@@ -1,14 +1,14 @@
-//! Suite de tests d'intégration, unitaires, sécurité et chaos pour `llamabench` v0.2.0 (Rust pur + ASM x86_64).
+//! Suite de tests d'intégration, unitaires, sécurité et chaos pour `llamabench` v0.3.0 (Rust pur + ASM x86_64 AVX2/BMI2).
 
 use llamabench::config::{
     build_llama_cli_cmd, build_llama_server_cmd, compute_config_fingerprint, interpolate_env_str,
     load_manifest, parse_manifest_json,
 };
-use llamabench::http_client::{http_post_sse, http_request, HttpError};
+use llamabench::http_client::{http_post_sse, http_request, HttpConnPool, HttpError};
 use llamabench::json::{self, JsonValue};
 use llamabench::metrics::{
     compute_distribution_stats, list_live_mock_server_pids, parse_nvidia_smi_output,
-    pid_alive_non_zombie, ResourceMonitor,
+    pid_alive_non_zombie, sample_process_ram_mb, ResourceMonitor,
 };
 use llamabench::orchestrator::{run_benchmark, RunOptions};
 use llamabench::report::{generate_html_report, verify_report_html};
@@ -16,10 +16,11 @@ use llamabench::report_charts::{compute_pareto_frontier, ParetoPoint};
 use llamabench::runner::{
     parse_llama_cli_stderr_timings, resolve_llamabench_exe, LlamaServerRunner,
 };
-use llamabench::sha256::sha256_hex;
+use llamabench::sha256::{sha256_bytes, sha256_hex};
 use llamabench::storage::BenchmarkStorage;
 use llamabench::sys_asm::{
-    fnv1a64, getpid, kill_raw, lfence, monotonic_ns, rdtscp, simd_find_byte, simd_has_nul,
+    cpu_has_avx2_bmi2, fnv1a64, getpid, kill_raw, lfence, monotonic_ns, monotonic_ns_raw_syscall,
+    poll_fd, rdtscp, simd_find_byte, simd_find_html_special, simd_find_json_special, simd_has_nul,
     simd_sum_neg_logprobs, SIGTERM,
 };
 use llamabench::tasks::code_gen::run_code_in_sandbox;
@@ -1386,4 +1387,394 @@ fn report_xss_pareto_ties_and_8x50_stress() {
     assert!(elapsed < Duration::from_secs(1), "report took {elapsed:?}");
     let issues = verify_report_html(&html);
     assert!(issues.is_empty(), "XSS/HTML issues: {issues:?}");
+}
+
+// =========================================================================
+// 7. Optimisations v0.3.0 : AVX2/BMI2, SHA-256 ASM, poll_fd, Keep-Alive, RSS
+// =========================================================================
+
+fn sha256_scalar_ref(data: &[u8]) -> [u8; 32] {
+    const K: [u32; 64] = [
+        0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
+        0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
+        0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
+        0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
+        0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
+        0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
+        0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
+        0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+        0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+        0xc67178f2,
+    ];
+    let mut h: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+    let bit_len = (data.len() as u64) * 8;
+    let mut padded = data.to_vec();
+    padded.push(0x80);
+    while padded.len() % 64 != 56 {
+        padded.push(0);
+    }
+    padded.extend_from_slice(&bit_len.to_be_bytes());
+    let mut w = [0u32; 64];
+    for chunk in padded.as_chunks::<64>().0 {
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([
+                chunk[i * 4],
+                chunk[i * 4 + 1],
+                chunk[i * 4 + 2],
+                chunk[i * 4 + 3],
+            ]);
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16]
+                .wrapping_add(s0)
+                .wrapping_add(w[i - 7])
+                .wrapping_add(s1);
+        }
+        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ ((!e) & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        h[0] = h[0].wrapping_add(a);
+        h[1] = h[1].wrapping_add(b);
+        h[2] = h[2].wrapping_add(c);
+        h[3] = h[3].wrapping_add(d);
+        h[4] = h[4].wrapping_add(e);
+        h[5] = h[5].wrapping_add(f);
+        h[6] = h[6].wrapping_add(g);
+        h[7] = h[7].wrapping_add(hh);
+    }
+    let mut out = [0u8; 32];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn v030_cpu_caps_and_raw_syscall_clock() {
+    assert!(
+        cpu_has_avx2_bmi2(),
+        "expected AVX2+BMI1+BMI2 on host Haswell Xeon"
+    );
+    let t0 = monotonic_ns_raw_syscall();
+    assert!(t0 > 0);
+    let t1 = monotonic_ns_raw_syscall();
+    assert!(t1 >= t0);
+}
+
+#[test]
+fn v030_simd_find_json_special_exhaustive() {
+    let mut backing = vec![b'a'; 1200];
+    let mut lengths: Vec<usize> = (0..=130).collect();
+    lengths.push(1025);
+
+    // Clean ASCII 0x20..=0x7f (excluding '"' and '\\') and non-ASCII 0x80..=0xff must never match.
+    for len in &lengths {
+        for align in 0..16 {
+            for (i, b) in backing[align..align + len].iter_mut().enumerate() {
+                let mut v = ((i * 37 + 0x20) % 256) as u8;
+                if v < 0x20 {
+                    v += 0x20;
+                }
+                if v == b'"' || v == b'\\' {
+                    v = b'x';
+                }
+                *b = v;
+            }
+            assert_eq!(
+                simd_find_json_special(&backing[align..align + len]),
+                *len,
+                "false positive on clean len={len} align={align}"
+            );
+        }
+    }
+
+    // Explicit non-ASCII 0x80..=0xff check across >64B buffer.
+    let high: Vec<u8> = (0x80u8..=0xffu8).collect();
+    assert_eq!(simd_find_json_special(&high), high.len());
+
+    // Exact hit detection for '"', '\\', and every control byte 0x00..=0x1f.
+    let mut specials: Vec<u8> = (0x00u8..=0x1fu8).collect();
+    specials.push(b'"');
+    specials.push(b'\\');
+    for &sp in &specials {
+        for len in [1usize, 15, 16, 17, 31, 32, 33, 64, 65, 130, 1025] {
+            for pos in [0usize, len / 2, len - 1] {
+                for align in [0usize, 3, 7, 15] {
+                    backing[align..align + len].fill(b'z');
+                    backing[align + pos] = sp;
+                    assert_eq!(
+                        simd_find_json_special(&backing[align..align + len]),
+                        pos,
+                        "mismatch for byte=0x{sp:02x} len={len} pos={pos} align={align}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v030_simd_find_html_special_exhaustive() {
+    let mut backing = vec![b'a'; 1200];
+    let mut lengths: Vec<usize> = (0..=130).collect();
+    lengths.push(1025);
+
+    for len in &lengths {
+        for align in 0..16 {
+            for (i, b) in backing[align..align + len].iter_mut().enumerate() {
+                let mut v = ((i * 29 + 0x20) % 256) as u8;
+                if matches!(v, b'<' | b'>' | b'&' | b'"' | b'\'') {
+                    v = b'q';
+                }
+                *b = v;
+            }
+            assert_eq!(
+                simd_find_html_special(&backing[align..align + len]),
+                *len,
+                "false positive on clean html len={len} align={align}"
+            );
+        }
+    }
+
+    for &sp in b"<>&\"'" {
+        for len in [1usize, 15, 16, 17, 31, 32, 33, 64, 65, 130, 1025] {
+            for pos in [0usize, len / 2, len - 1] {
+                for align in [0usize, 1, 5, 15] {
+                    backing[align..align + len].fill(b'M');
+                    backing[align + pos] = sp;
+                    assert_eq!(
+                        simd_find_html_special(&backing[align..align + len]),
+                        pos,
+                        "html mismatch for byte={sp:?} len={len} pos={pos} align={align}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn v030_sha256_asm_edge_lengths_and_1mib() {
+    for len in 0..=200usize {
+        let data: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let got = sha256_bytes(&data);
+        let exp = sha256_scalar_ref(&data);
+        assert_eq!(got, exp, "SHA-256 mismatch at length {len}");
+    }
+    let big: Vec<u8> = (0..(1024 * 1024))
+        .map(|i| ((i * 31 + 7) & 0xff) as u8)
+        .collect();
+    assert_eq!(sha256_bytes(&big), sha256_scalar_ref(&big));
+}
+
+#[test]
+fn v030_poll_fd_timeout_read_and_hup() {
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn write(fd: i32, buf: *const std::ffi::c_void, count: usize) -> isize;
+        fn read(fd: i32, buf: *mut std::ffi::c_void, count: usize) -> isize;
+        fn close(fd: i32) -> i32;
+    }
+    let mut fds = [0i32; 2];
+    assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+    let rfd = fds[0];
+    let wfd = fds[1];
+
+    let poll_no_eintr = |fd: i32, ms: i32| -> i32 {
+        loop {
+            let rc = poll_fd(fd, ms);
+            if rc != -4 {
+                return rc;
+            }
+        }
+    };
+
+    // Timeout on empty pipe returns 0.
+    let rc0 = poll_no_eintr(rfd, 20);
+    assert_eq!(rc0, 0, "expected timeout 0, got {rc0}");
+
+    // Readable pipe returns > 0.
+    let byte = *b"x";
+    assert_eq!(
+        unsafe { write(wfd, byte.as_ptr() as *const std::ffi::c_void, 1) },
+        1
+    );
+    let rc1 = poll_no_eintr(rfd, 100);
+    assert!(rc1 > 0, "expected readable > 0, got {rc1}");
+
+    // Drain then close writer -> POLLHUP returns > 0.
+    let mut drain = [0u8; 4];
+    assert_eq!(
+        unsafe { read(rfd, drain.as_mut_ptr() as *mut std::ffi::c_void, 4) },
+        1
+    );
+    unsafe {
+        let _ = close(wfd);
+    }
+    let rc2 = poll_no_eintr(rfd, 100);
+    assert!(rc2 > 0, "expected POLLHUP > 0, got {rc2}");
+    unsafe {
+        let _ = close(rfd);
+    }
+}
+
+#[test]
+fn v030_http_conn_pool_keepalive_reuse_and_reconnect() {
+    use std::sync::atomic::AtomicUsize;
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind keepalive server");
+    let port = listener.local_addr().unwrap().port();
+    let accepts = Arc::new(AtomicUsize::new(0));
+    let accepts_srv = Arc::clone(&accepts);
+
+    let srv = thread::spawn(move || {
+        // Connexion 1 : sert 5 requêtes Keep-Alive, puis ferme à la 6e (après lecture).
+        if let Ok((mut s1, _)) = listener.accept() {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s1.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 2048];
+            for idx in 0..5 {
+                let n = s1.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                let body = format!(r#"{{"req":{idx}}}"#);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s1.write_all(resp.as_bytes());
+                let _ = s1.flush();
+            }
+            // Drop s1 ici -> la prochaine requête sur la socket idle déclenche EOF et reconnexion.
+        }
+        // Connexion 2 : reconnexion transparente du pool.
+        if let Ok((mut s2, _)) = listener.accept() {
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let _ = s2.set_read_timeout(Some(Duration::from_secs(3)));
+            let mut buf = [0u8; 2048];
+            let _ = s2.read(&mut buf);
+            let body = r#"{"req":"reconnected"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s2.write_all(resp.as_bytes());
+            let _ = s2.flush();
+        }
+    });
+
+    let mut pool = HttpConnPool::new("127.0.0.1", port);
+    for idx in 0..5 {
+        let r = pool
+            .request("GET", "/ka", &[], None, 2.0, 2.0, 4096)
+            .expect("keepalive request ok");
+        assert_eq!(r.status, 200);
+        assert_eq!(
+            String::from_utf8(r.body).unwrap(),
+            format!(r#"{{"req":{idx}}}"#)
+        );
+    }
+    assert_eq!(
+        accepts.load(Ordering::SeqCst),
+        1,
+        "all 5 requests must reuse 1 TCP connection"
+    );
+
+    // 6e requête : le serveur a fermé la socket idle -> reconnexion transparente unique.
+    let r6 = pool
+        .request("GET", "/ka", &[], None, 2.0, 2.0, 4096)
+        .expect("transparent reconnect ok");
+    assert_eq!(r6.status, 200);
+    assert_eq!(
+        String::from_utf8(r6.body).unwrap(),
+        r#"{"req":"reconnected"}"#
+    );
+    srv.join().unwrap();
+    assert_eq!(accepts.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn v030_sample_process_ram_mb_matches_proc_status() {
+    // Dedicated child process avoids summing RSS of sibling tests' children running in parallel.
+    let mut child = Command::new("/bin/sleep")
+        .arg("5")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn sleep");
+    thread::sleep(Duration::from_millis(50));
+    let cpid = child.id() as i32;
+    let status = fs::read_to_string(format!("/proc/{cpid}/status")).expect("read child status");
+    let vmrss_kb: f64 = status
+        .lines()
+        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|tok| tok.parse().ok())
+        .expect("VmRSS present");
+    let expected_mb = vmrss_kb / 1024.0;
+    let (sampled_opt, src) = sample_process_ram_mb(cpid);
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(src, "proc");
+    let sampled_mb = sampled_opt.expect("sample_process_ram_mb returns Some");
+    let abs_diff = (sampled_mb - expected_mb).abs();
+    assert!(
+        abs_diff < 0.5,
+        "read_proc_stat_fast RSS mismatch: sampled={sampled_mb:.2} MB vs VmRSS={expected_mb:.2} MB"
+    );
+}
+
+#[test]
+fn v030_format_compliance_unique_items_large_array() {
+    let schema_val = json::parse_strict(r#"{"type":"array","uniqueItems":true}"#).unwrap();
+    let schema = schema_val.as_object().unwrap();
+
+    let unique_items = (0..20)
+        .map(|i| format!(r#"{{"k":{i},"v":"x{i}"}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let ok = evaluate_format_output(&format!("[{unique_items}]"), schema, true);
+    assert!(
+        ok.passed,
+        "expected 20 unique items to pass: {:?}",
+        ok.errors
+    );
+
+    let mut dup_vec: Vec<String> = (0..19)
+        .map(|i| format!(r#"{{"k":{i},"v":"x{i}"}}"#))
+        .collect();
+    // Same object as index 0 with reversed key order tests canonical_key_into!
+    dup_vec.push(r#"{"v":"x0","k":0}"#.to_string());
+    let dup = evaluate_format_output(&format!("[{}]", dup_vec.join(",")), schema, true);
+    assert!(!dup.passed, "expected duplicate at index 19 to fail");
+    assert!(
+        dup.errors.iter().any(|e| e.contains("[19]")),
+        "expected index 19 in errors: {:?}",
+        dup.errors
+    );
 }

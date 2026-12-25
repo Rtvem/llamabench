@@ -5,11 +5,12 @@ use crate::json::{self, JsonValue};
 use crate::metrics::compute_distribution_stats;
 use crate::sha256::{random_hex_16, sha256_hex};
 use crate::sys_asm::{fnv1a64, getpid, monotonic_ns};
-use crate::tasks::scoring::{compute_composite_score, summarize_task_rows};
+use crate::tasks::scoring::{compute_composite_score, summarize_task_row_refs};
 use crate::types::{
     json_opt_f64, BenchmarkManifest, ErrorCategory, EvaluationResult, ItemStatus, ModelConfig,
     ResourceSnapshot, RunStatus,
 };
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs;
@@ -67,6 +68,8 @@ extern "C" {
     ) -> c_int;
     fn sqlite3_step(stmt: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_finalize(stmt: *mut Sqlite3Stmt) -> c_int;
+    fn sqlite3_reset(stmt: *mut Sqlite3Stmt) -> c_int;
+    fn sqlite3_clear_bindings(stmt: *mut Sqlite3Stmt) -> c_int;
     fn sqlite3_changes(db: *mut Sqlite3) -> c_int;
     fn sqlite3_bind_text(
         stmt: *mut Sqlite3Stmt,
@@ -158,8 +161,107 @@ CREATE INDEX IF NOT EXISTS idx_item_results_run_task ON item_results(run_id, tas
 CREATE INDEX IF NOT EXISTS idx_item_results_status ON item_results(run_id, model_id, status);
 ";
 
+const UPSERT_ITEM_SQL: &str = "INSERT INTO item_results (run_id, model_id, task_name, item_id, prompt, expected, output, passed, score, status, error_category, error_message, ttft_ms, total_ms, prompt_eval_ms, generation_ms, prompt_tokens, completion_tokens, prompt_tok_s, gen_tok_s, itl_json, timing_source, diagnostics_json, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(run_id, model_id, task_name, item_id) DO UPDATE SET output = excluded.output, passed = excluded.passed, score = excluded.score, status = excluded.status, error_category = excluded.error_category, error_message = excluded.error_message, ttft_ms = excluded.ttft_ms, total_ms = excluded.total_ms, prompt_eval_ms = excluded.prompt_eval_ms, generation_ms = excluded.generation_ms, prompt_tokens = excluded.prompt_tokens, completion_tokens = excluded.completion_tokens, prompt_tok_s = excluded.prompt_tok_s, gen_tok_s = excluded.gen_tok_s, itl_json = excluded.itl_json, timing_source = excluded.timing_source, diagnostics_json = excluded.diagnostics_json, attempt = item_results.attempt + 1, updated_at = excluded.updated_at";
+const COUNT_ITEMS_SQL: &str = "SELECT COUNT(*) FROM item_results WHERE run_id = ?";
+
 struct RawDb {
     ptr: *mut Sqlite3,
+    stmt_begin: *mut Sqlite3Stmt,
+    stmt_commit: *mut Sqlite3Stmt,
+    stmt_rollback: *mut Sqlite3Stmt,
+    stmt_upsert_item: *mut Sqlite3Stmt,
+    stmt_count_items: *mut Sqlite3Stmt,
+}
+
+impl RawDb {
+    fn new(ptr: *mut Sqlite3) -> Self {
+        Self {
+            ptr,
+            stmt_begin: ptr::null_mut(),
+            stmt_commit: ptr::null_mut(),
+            stmt_rollback: ptr::null_mut(),
+            stmt_upsert_item: ptr::null_mut(),
+            stmt_count_items: ptr::null_mut(),
+        }
+    }
+
+    fn exec_cached_tx(&mut self, which: u8) -> Result<(), (c_int, String)> {
+        let (slot, sql) = match which {
+            0 => (&mut self.stmt_begin, "BEGIN IMMEDIATE;"),
+            1 => (&mut self.stmt_commit, "COMMIT;"),
+            _ => (&mut self.stmt_rollback, "ROLLBACK;"),
+        };
+        if slot.is_null() {
+            let c_sql = CString::new(sql).map_err(|_| (-1, "SQL NUL".to_string()))?;
+            let rc = unsafe {
+                sqlite3_prepare_v2(
+                    self.ptr,
+                    c_sql.as_ptr(),
+                    sql.len() as c_int,
+                    slot,
+                    ptr::null_mut(),
+                )
+            };
+            if rc != SQLITE_OK || slot.is_null() {
+                return Err((rc & 0xff, db_errmsg(self.ptr)));
+            }
+        }
+        let stmt = *slot;
+        let rc = unsafe { sqlite3_step(stmt) };
+        unsafe {
+            let _ = sqlite3_reset(stmt);
+        }
+        if rc != SQLITE_DONE {
+            return Err((rc & 0xff, db_errmsg(self.ptr)));
+        }
+        Ok(())
+    }
+
+    fn prepare_cached_upsert(&mut self) -> Result<*mut Sqlite3Stmt, (c_int, String)> {
+        if self.stmt_upsert_item.is_null() {
+            let c_sql = CString::new(UPSERT_ITEM_SQL).map_err(|_| (-1, "SQL NUL".to_string()))?;
+            let rc = unsafe {
+                sqlite3_prepare_v2(
+                    self.ptr,
+                    c_sql.as_ptr(),
+                    UPSERT_ITEM_SQL.len() as c_int,
+                    &mut self.stmt_upsert_item,
+                    ptr::null_mut(),
+                )
+            };
+            if rc != SQLITE_OK || self.stmt_upsert_item.is_null() {
+                return Err((rc & 0xff, db_errmsg(self.ptr)));
+            }
+        }
+        unsafe {
+            let _ = sqlite3_reset(self.stmt_upsert_item);
+            let _ = sqlite3_clear_bindings(self.stmt_upsert_item);
+        }
+        Ok(self.stmt_upsert_item)
+    }
+
+    fn prepare_cached_count(&mut self) -> Result<*mut Sqlite3Stmt, (c_int, String)> {
+        if self.stmt_count_items.is_null() {
+            let c_sql = CString::new(COUNT_ITEMS_SQL).map_err(|_| (-1, "SQL NUL".to_string()))?;
+            let rc = unsafe {
+                sqlite3_prepare_v2(
+                    self.ptr,
+                    c_sql.as_ptr(),
+                    COUNT_ITEMS_SQL.len() as c_int,
+                    &mut self.stmt_count_items,
+                    ptr::null_mut(),
+                )
+            };
+            if rc != SQLITE_OK || self.stmt_count_items.is_null() {
+                return Err((rc & 0xff, db_errmsg(self.ptr)));
+            }
+        }
+        unsafe {
+            let _ = sqlite3_reset(self.stmt_count_items);
+            let _ = sqlite3_clear_bindings(self.stmt_count_items);
+        }
+        Ok(self.stmt_count_items)
+    }
 }
 
 // `SQLITE_OPEN_FULLMUTEX` active la sérialisation interne SQLite, et `BenchmarkStorage` ajoute son propre `Mutex`.
@@ -167,6 +269,20 @@ unsafe impl Send for RawDb {}
 
 impl Drop for RawDb {
     fn drop(&mut self) {
+        for slot in [
+            &mut self.stmt_begin,
+            &mut self.stmt_commit,
+            &mut self.stmt_rollback,
+            &mut self.stmt_upsert_item,
+            &mut self.stmt_count_items,
+        ] {
+            if !slot.is_null() {
+                unsafe {
+                    let _ = sqlite3_finalize(*slot);
+                }
+                *slot = ptr::null_mut();
+            }
+        }
         if !self.ptr.is_null() {
             unsafe {
                 let _ = sqlite3_close(self.ptr);
@@ -174,6 +290,46 @@ impl Drop for RawDb {
             self.ptr = ptr::null_mut();
         }
     }
+}
+
+/// Bind avec `SQLITE_STATIC` (`None`) : l'appelant DOIT appeler `sqlite3_reset` et
+/// `sqlite3_clear_bindings` avant de libérer les tampons empruntés par `params`.
+fn bind_params_static(
+    db: *mut Sqlite3,
+    stmt: *mut Sqlite3Stmt,
+    params: &[BindVal<'_>],
+) -> Result<(), (c_int, String)> {
+    for (i, p) in params.iter().enumerate() {
+        let idx = (i + 1) as c_int;
+        let brc = match p {
+            BindVal::Text(s) => unsafe {
+                sqlite3_bind_text(
+                    stmt,
+                    idx,
+                    s.as_ptr() as *const c_char,
+                    s.len() as c_int,
+                    None,
+                )
+            },
+            BindVal::Int(v) => unsafe { sqlite3_bind_int64(stmt, idx, *v) },
+            BindVal::Float(v) => {
+                if v.is_finite() {
+                    unsafe { sqlite3_bind_double(stmt, idx, *v) }
+                } else {
+                    unsafe { sqlite3_bind_null(stmt, idx) }
+                }
+            }
+            BindVal::OptFloat(ov) => match ov {
+                Some(v) if v.is_finite() => unsafe { sqlite3_bind_double(stmt, idx, *v) },
+                _ => unsafe { sqlite3_bind_null(stmt, idx) },
+            },
+            BindVal::Null => unsafe { sqlite3_bind_null(stmt, idx) },
+        };
+        if brc != SQLITE_OK {
+            return Err((brc & 0xff, db_errmsg(db)));
+        }
+    }
+    Ok(())
 }
 
 struct StmtGuard {
@@ -329,12 +485,18 @@ fn now_unix() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn safe_text(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        s.to_string()
+fn safe_text(s: &str, max_chars: usize) -> Cow<'_, str> {
+    if s.len() <= max_chars || s.chars().count() <= max_chars {
+        Cow::Borrowed(s)
     } else {
-        let head: String = s.chars().take(max_chars).collect();
-        format!("{head}\n...[TRONQUÉ]")
+        let mut end = s.len();
+        for (i, (idx, _)) in s.char_indices().enumerate() {
+            if i == max_chars {
+                end = idx;
+                break;
+            }
+        }
+        Cow::Owned(format!("{}\n...[TRONQUÉ]", &s[..end]))
     }
 }
 
@@ -381,7 +543,7 @@ impl BenchmarkStorage {
         }
         let storage = Self {
             db_path: path.to_path_buf(),
-            raw: Mutex::new(RawDb { ptr }),
+            raw: Mutex::new(RawDb::new(ptr)),
         };
         storage.configure_and_init()?;
         Ok(storage)
@@ -391,6 +553,9 @@ impl BenchmarkStorage {
         let g = self.raw.lock().map_err(|_| "Mutex DB empoisonné")?;
         exec_raw(g.ptr, "PRAGMA foreign_keys = ON;").map_err(|(_, m)| m)?;
         exec_raw(g.ptr, "PRAGMA synchronous = NORMAL;").map_err(|(_, m)| m)?;
+        exec_raw(g.ptr, "PRAGMA cache_size = -64000;").map_err(|(_, m)| m)?;
+        exec_raw(g.ptr, "PRAGMA temp_store = MEMORY;").map_err(|(_, m)| m)?;
+        exec_raw(g.ptr, "PRAGMA mmap_size = 268435456;").map_err(|(_, m)| m)?;
         for attempt in 0..10 {
             match exec_raw(g.ptr, "PRAGMA journal_mode = WAL;") {
                 Ok(()) => break,
@@ -429,10 +594,10 @@ impl BenchmarkStorage {
     where
         F: FnMut(*mut Sqlite3) -> Result<T, (c_int, String)>,
     {
-        let g = self.raw.lock().map_err(|_| "Mutex DB empoisonné")?;
+        let mut g = self.raw.lock().map_err(|_| "Mutex DB empoisonné")?;
         let mut last_err = String::new();
         for attempt in 0..12 {
-            if let Err((code, msg)) = exec_raw(g.ptr, "BEGIN IMMEDIATE;") {
+            if let Err((code, msg)) = g.exec_cached_tx(0) {
                 if code == SQLITE_BUSY || code == SQLITE_LOCKED {
                     last_err = msg;
                     jitter_sleep(attempt);
@@ -441,10 +606,10 @@ impl BenchmarkStorage {
                 return Err(msg);
             }
             match f(g.ptr) {
-                Ok(val) => match exec_raw(g.ptr, "COMMIT;") {
+                Ok(val) => match g.exec_cached_tx(1) {
                     Ok(()) => return Ok(val),
                     Err((code, msg)) => {
-                        let _ = exec_raw(g.ptr, "ROLLBACK;");
+                        let _ = g.exec_cached_tx(2);
                         if code == SQLITE_BUSY || code == SQLITE_LOCKED {
                             last_err = msg;
                             jitter_sleep(attempt);
@@ -454,7 +619,7 @@ impl BenchmarkStorage {
                     }
                 },
                 Err((code, msg)) => {
-                    let _ = exec_raw(g.ptr, "ROLLBACK;");
+                    let _ = g.exec_cached_tx(2);
                     if code == SQLITE_BUSY || code == SQLITE_LOCKED {
                         last_err = msg;
                         jitter_sleep(attempt);
@@ -808,16 +973,27 @@ impl BenchmarkStorage {
         let expected_s = safe_text(&res.expected, 100_000);
         let output_s = safe_text(&res.output, 100_000);
         let err_s = safe_text(&res.error_message, 4000);
-        let itl_json = JsonValue::Array(
-            t.inter_token_latencies_ms
-                .iter()
-                .copied()
-                .filter(|v| v.is_finite() && *v >= 0.0)
-                .map(JsonValue::Float)
-                .collect(),
-        )
-        .to_json_string();
-        let diag_json = JsonValue::Object(res.diagnostics.clone()).to_json_string();
+        let mut itl_json = String::with_capacity(t.inter_token_latencies_ms.len() * 8 + 2);
+        itl_json.push('[');
+        {
+            use std::fmt::Write;
+            let mut first = true;
+            for &v in &t.inter_token_latencies_ms {
+                if v.is_finite() && v >= 0.0 {
+                    if !first {
+                        itl_json.push(',');
+                    }
+                    first = false;
+                    let _ = write!(itl_json, "{v}");
+                }
+            }
+        }
+        itl_json.push(']');
+        let diag_json = if res.diagnostics.is_empty() {
+            Cow::Borrowed("{}")
+        } else {
+            Cow::Owned(JsonValue::Object(res.diagnostics.clone()).to_json_string())
+        };
         let passed_i = if res.passed { 1i64 } else { 0i64 };
         let score = if res.score.is_finite() {
             res.score.clamp(0.0, 1.0)
@@ -825,44 +1001,87 @@ impl BenchmarkStorage {
             0.0
         };
 
-        self.run_write_tx(|db| {
-            let st = prepare_and_bind(
-                db,
-                "INSERT INTO item_results (run_id, model_id, task_name, item_id, prompt, expected, output, passed, score, status, error_category, error_message, ttft_ms, total_ms, prompt_eval_ms, generation_ms, prompt_tokens, completion_tokens, prompt_tok_s, gen_tok_s, itl_json, timing_source, diagnostics_json, attempt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?) ON CONFLICT(run_id, model_id, task_name, item_id) DO UPDATE SET output = excluded.output, passed = excluded.passed, score = excluded.score, status = excluded.status, error_category = excluded.error_category, error_message = excluded.error_message, ttft_ms = excluded.ttft_ms, total_ms = excluded.total_ms, prompt_eval_ms = excluded.prompt_eval_ms, generation_ms = excluded.generation_ms, prompt_tokens = excluded.prompt_tokens, completion_tokens = excluded.completion_tokens, prompt_tok_s = excluded.prompt_tok_s, gen_tok_s = excluded.gen_tok_s, itl_json = excluded.itl_json, timing_source = excluded.timing_source, diagnostics_json = excluded.diagnostics_json, attempt = item_results.attempt + 1, updated_at = excluded.updated_at",
-                &[
-                    BindVal::Text(run_id),
-                    BindVal::Text(model_id),
-                    BindVal::Text(&res.task_name),
-                    BindVal::Text(&res.item_id),
-                    BindVal::Text(&prompt_s),
-                    BindVal::Text(&expected_s),
-                    BindVal::Text(&output_s),
-                    BindVal::Int(passed_i),
-                    BindVal::Float(score),
-                    BindVal::Text(res.status.as_str()),
-                    BindVal::Text(res.error_category.as_str()),
-                    BindVal::Text(&err_s),
-                    BindVal::OptFloat(t.ttft_ms),
-                    BindVal::OptFloat(t.total_ms),
-                    BindVal::OptFloat(t.prompt_eval_ms),
-                    BindVal::OptFloat(t.generation_ms),
-                    BindVal::Int(t.prompt_tokens as i64),
-                    BindVal::Int(t.completion_tokens as i64),
-                    BindVal::OptFloat(t.prompt_tok_s),
-                    BindVal::OptFloat(t.gen_tok_s),
-                    BindVal::Text(&itl_json),
-                    BindVal::Text(&t.timing_source),
-                    BindVal::Text(&diag_json),
-                    BindVal::Float(now),
-                    BindVal::Float(now),
-                ],
-            )?;
-            let rc = unsafe { sqlite3_step(st.ptr) };
-            if rc != SQLITE_DONE {
-                return Err((rc & 0xff, db_errmsg(db)));
+        let params = [
+            BindVal::Text(run_id),
+            BindVal::Text(model_id),
+            BindVal::Text(&res.task_name),
+            BindVal::Text(&res.item_id),
+            BindVal::Text(&prompt_s),
+            BindVal::Text(&expected_s),
+            BindVal::Text(&output_s),
+            BindVal::Int(passed_i),
+            BindVal::Float(score),
+            BindVal::Text(res.status.as_str()),
+            BindVal::Text(res.error_category.as_str()),
+            BindVal::Text(&err_s),
+            BindVal::OptFloat(t.ttft_ms),
+            BindVal::OptFloat(t.total_ms),
+            BindVal::OptFloat(t.prompt_eval_ms),
+            BindVal::OptFloat(t.generation_ms),
+            BindVal::Int(t.prompt_tokens as i64),
+            BindVal::Int(t.completion_tokens as i64),
+            BindVal::OptFloat(t.prompt_tok_s),
+            BindVal::OptFloat(t.gen_tok_s),
+            BindVal::Text(&itl_json),
+            BindVal::Text(&t.timing_source),
+            BindVal::Text(&diag_json),
+            BindVal::Float(now),
+            BindVal::Float(now),
+        ];
+        let mut g = self.raw.lock().map_err(|_| "Mutex DB empoisonné")?;
+        let mut last_err = String::new();
+        for attempt in 0..12 {
+            if let Err((code, msg)) = g.exec_cached_tx(0) {
+                if code == SQLITE_BUSY || code == SQLITE_LOCKED {
+                    last_err = msg;
+                    jitter_sleep(attempt);
+                    continue;
+                }
+                return Err(msg);
             }
-            Ok(())
-        })
+            let step_res = (|| -> Result<(), (c_int, String)> {
+                let stmt = g.prepare_cached_upsert()?;
+                let inner = (|| -> Result<(), (c_int, String)> {
+                    bind_params_static(g.ptr, stmt, &params)?;
+                    let rc = unsafe { sqlite3_step(stmt) };
+                    if rc != SQLITE_DONE {
+                        return Err((rc & 0xff, db_errmsg(g.ptr)));
+                    }
+                    Ok(())
+                })();
+                unsafe {
+                    let _ = sqlite3_reset(stmt);
+                    let _ = sqlite3_clear_bindings(stmt);
+                }
+                inner
+            })();
+            match step_res {
+                Ok(()) => match g.exec_cached_tx(1) {
+                    Ok(()) => return Ok(()),
+                    Err((code, msg)) => {
+                        let _ = g.exec_cached_tx(2);
+                        if code == SQLITE_BUSY || code == SQLITE_LOCKED {
+                            last_err = msg;
+                            jitter_sleep(attempt);
+                            continue;
+                        }
+                        return Err(msg);
+                    }
+                },
+                Err((code, msg)) => {
+                    let _ = g.exec_cached_tx(2);
+                    if code == SQLITE_BUSY || code == SQLITE_LOCKED {
+                        last_err = msg;
+                        jitter_sleep(attempt);
+                        continue;
+                    }
+                    return Err(msg);
+                }
+            }
+        }
+        Err(format!(
+            "Contention SQLite persistante après 12 tentatives: {last_err}"
+        ))
     }
 
     pub fn get_completed_item_keys(
@@ -898,18 +1117,22 @@ impl BenchmarkStorage {
     }
 
     pub fn count_items(&self, run_id: &str) -> Result<usize, String> {
-        let g = self.raw.lock().map_err(|_| "Mutex DB empoisonné")?;
-        let st = prepare_and_bind(
-            g.ptr,
-            "SELECT COUNT(*) FROM item_results WHERE run_id = ?",
-            &[BindVal::Text(run_id)],
-        )
-        .map_err(|(_, m)| m)?;
-        if unsafe { sqlite3_step(st.ptr) } == SQLITE_ROW {
-            Ok(col_opt_i64(st.ptr, 0).unwrap_or(0).max(0) as usize)
-        } else {
-            Ok(0)
+        let mut g = self.raw.lock().map_err(|_| "Mutex DB empoisonné")?;
+        let stmt = g.prepare_cached_count().map_err(|(_, m)| m)?;
+        let inner = (|| -> Result<usize, (c_int, String)> {
+            bind_params_static(g.ptr, stmt, &[BindVal::Text(run_id)])?;
+            let res = if unsafe { sqlite3_step(stmt) } == SQLITE_ROW {
+                col_opt_i64(stmt, 0).unwrap_or(0).max(0) as usize
+            } else {
+                0
+            };
+            Ok(res)
+        })();
+        unsafe {
+            let _ = sqlite3_reset(stmt);
+            let _ = sqlite3_clear_bindings(stmt);
         }
+        inner.map_err(|(_, m)| m)
     }
 
     pub fn get_item_rows(
@@ -974,8 +1197,11 @@ impl BenchmarkStorage {
             m.insert("gen_tok_s".into(), json_opt_f64(col_opt_f64(st.ptr, 19)));
             m.insert("timing_source".into(), JsonValue::Str(col_text(st.ptr, 20)));
             let dj = col_text(st.ptr, 21);
-            let diags =
-                json::parse_strict(&dj).unwrap_or_else(|_| JsonValue::Object(BTreeMap::new()));
+            let diags = if dj == "{}" || dj.is_empty() {
+                JsonValue::Object(BTreeMap::new())
+            } else {
+                json::parse_strict(&dj).unwrap_or_else(|_| JsonValue::Object(BTreeMap::new()))
+            };
             m.insert("diagnostics".into(), diags);
             m.insert(
                 "attempt".into(),
@@ -1000,13 +1226,21 @@ impl BenchmarkStorage {
         while unsafe { sqlite3_step(st.ptr) } == SQLITE_ROW {
             let mut m = BTreeMap::new();
             m.insert("model_id".into(), JsonValue::Str(col_text(st.ptr, 0)));
-            let cfg_j = json::parse_strict(&col_text(st.ptr, 1))
-                .unwrap_or_else(|_| JsonValue::Object(BTreeMap::new()));
+            let cfg_s = col_text(st.ptr, 1);
+            let cfg_j = if cfg_s == "{}" || cfg_s.is_empty() {
+                JsonValue::Object(BTreeMap::new())
+            } else {
+                json::parse_strict(&cfg_s).unwrap_or_else(|_| JsonValue::Object(BTreeMap::new()))
+            };
             m.insert("model_config".into(), cfg_j);
             m.insert("status".into(), JsonValue::Str(col_text(st.ptr, 2)));
             m.insert("startup_ms".into(), json_opt_f64(col_opt_f64(st.ptr, 3)));
-            let warm_j = json::parse_strict(&col_text(st.ptr, 4))
-                .unwrap_or_else(|_| JsonValue::Array(Vec::new()));
+            let warm_s = col_text(st.ptr, 4);
+            let warm_j = if warm_s == "[]" || warm_s.is_empty() {
+                JsonValue::Array(Vec::new())
+            } else {
+                json::parse_strict(&warm_s).unwrap_or_else(|_| JsonValue::Array(Vec::new()))
+            };
             m.insert("warmup_ms".into(), warm_j);
             m.insert("peak_ram_mb".into(), json_opt_f64(col_opt_f64(st.ptr, 5)));
             m.insert("peak_vram_mb".into(), json_opt_f64(col_opt_f64(st.ptr, 6)));
@@ -1053,14 +1287,11 @@ impl BenchmarkStorage {
         let model_runs = self.get_model_runs(run_id)?;
         let all_items = self.get_item_rows(run_id, None)?;
 
-        let mut items_by_model: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
+        let mut items_by_model: BTreeMap<&str, Vec<&JsonValue>> = BTreeMap::new();
         let mut tasks_seen: Vec<String> = Vec::new();
         for row in &all_items {
             if let Some(mid) = row.get("model_id").and_then(JsonValue::as_str) {
-                items_by_model
-                    .entry(mid.to_string())
-                    .or_default()
-                    .push(row.clone());
+                items_by_model.entry(mid).or_default().push(row);
             }
             if let Some(tn) = row.get("task_name").and_then(JsonValue::as_str) {
                 if !tasks_seen.iter().any(|x| x == tn) {
@@ -1069,7 +1300,7 @@ impl BenchmarkStorage {
             }
         }
 
-        let mut models_summary = Vec::new();
+        let mut models_summary = Vec::with_capacity(model_runs.len());
         for mr in &model_runs {
             let mid = mr
                 .get("model_id")
@@ -1077,18 +1308,18 @@ impl BenchmarkStorage {
                 .unwrap_or("?");
             let m_cfg = mr.get("model_config");
             let m_items = items_by_model.get(mid).map(Vec::as_slice).unwrap_or(&[]);
-            let mut by_task: BTreeMap<String, Vec<JsonValue>> = BTreeMap::new();
-            let mut ttft_vals = Vec::new();
-            let mut lat_vals = Vec::new();
-            let mut gen_tps = Vec::new();
-            let mut prompt_tps = Vec::new();
+            let mut by_task: BTreeMap<&str, Vec<&JsonValue>> = BTreeMap::new();
+            let mut ttft_vals = Vec::with_capacity(m_items.len());
+            let mut lat_vals = Vec::with_capacity(m_items.len());
+            let mut gen_tps = Vec::with_capacity(m_items.len());
+            let mut prompt_tps = Vec::with_capacity(m_items.len());
             let mut err_cnt = 0usize;
             let mut comp_cnt = 0usize;
             let mut pass_cnt = 0usize;
 
-            for it in m_items {
+            for &it in m_items {
                 if let Some(tn) = it.get("task_name").and_then(JsonValue::as_str) {
-                    by_task.entry(tn.to_string()).or_default().push(it.clone());
+                    by_task.entry(tn).or_default().push(it);
                 }
                 let st = it.get("status").and_then(JsonValue::as_str).unwrap_or("");
                 if st == "completed" {
@@ -1116,8 +1347,8 @@ impl BenchmarkStorage {
             let mut task_summaries = BTreeMap::new();
             let mut task_json = BTreeMap::new();
             for t in &tasks_seen {
-                let rows = by_task.get(t).map(Vec::as_slice).unwrap_or(&[]);
-                let ts = summarize_task_rows(t, rows);
+                let rows = by_task.get(t.as_str()).map(Vec::as_slice).unwrap_or(&[]);
+                let ts = summarize_task_row_refs(t, rows);
                 task_json.insert(t.clone(), ts.to_json());
                 task_summaries.insert(t.clone(), ts);
             }
@@ -1226,27 +1457,15 @@ impl BenchmarkStorage {
             models_summary.push(JsonValue::Object(ms));
         }
 
-        let mut grouped: BTreeMap<(String, String), BTreeMap<String, JsonValue>> = BTreeMap::new();
+        let mut grouped: BTreeMap<(&str, &str), BTreeMap<&str, &JsonValue>> = BTreeMap::new();
         for it in &all_items {
             let tn = it
                 .get("task_name")
                 .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string();
-            let iid = it
-                .get("item_id")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string();
-            let mid = it
-                .get("model_id")
-                .and_then(JsonValue::as_str)
-                .unwrap_or("")
-                .to_string();
-            grouped
-                .entry((tn, iid))
-                .or_default()
-                .insert(mid, it.clone());
+                .unwrap_or("");
+            let iid = it.get("item_id").and_then(JsonValue::as_str).unwrap_or("");
+            let mid = it.get("model_id").and_then(JsonValue::as_str).unwrap_or("");
+            grouped.entry((tn, iid)).or_default().insert(mid, it);
         }
         let mut failed_questions = Vec::new();
         for ((tn, iid), per_m) in grouped {
@@ -1284,11 +1503,11 @@ impl BenchmarkStorage {
                 ] {
                     e.insert(k.into(), md.get(k).cloned().unwrap_or(JsonValue::Null));
                 }
-                models_map.insert(mid, JsonValue::Object(e));
+                models_map.insert(mid.to_string(), JsonValue::Object(e));
             }
             let mut fq = BTreeMap::new();
-            fq.insert("task_name".into(), JsonValue::Str(tn));
-            fq.insert("item_id".into(), JsonValue::Str(iid));
+            fq.insert("task_name".into(), JsonValue::Str(tn.to_string()));
+            fq.insert("item_id".into(), JsonValue::Str(iid.to_string()));
             fq.insert("prompt".into(), prompt_val);
             fq.insert("expected".into(), expected_val);
             fq.insert("models".into(), JsonValue::Object(models_map));

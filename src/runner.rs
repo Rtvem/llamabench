@@ -1,7 +1,7 @@
 //! Pilotage anti-zombie des processus `llama-server` / `llama-cli` / `llamabench mock-server` via syscalls ASM x86_64.
 
 use crate::config::{build_llama_cli_cmd, build_llama_server_cmd};
-use crate::http_client::{http_post_sse, http_request, HttpError, SseStreamResult};
+use crate::http_client::{HttpConnPool, HttpError, SseStreamResult};
 use crate::json::{self, JsonValue};
 use crate::metrics::ResourceMonitor;
 use crate::sys_asm::{kill_pgid, monotonic_ns, set_pdeathsig, setsid, SIGKILL, SIGTERM};
@@ -290,6 +290,7 @@ pub struct LlamaServerRunner {
     stdout_drain: Option<BoundedDrain>,
     stderr_drain: Option<BoundedDrain>,
     monitor: Option<ResourceMonitor>,
+    http_pool: Option<HttpConnPool>,
     last_snapshot: ResourceSnapshot,
     pub startup_ms: Option<f64>,
     pub warmup_ms: Vec<f64>,
@@ -311,6 +312,7 @@ impl LlamaServerRunner {
             stdout_drain: None,
             stderr_drain: None,
             monitor: None,
+            http_pool: None,
             last_snapshot: ResourceSnapshot::default(),
             startup_ms: None,
             warmup_ms: Vec::new(),
@@ -420,6 +422,7 @@ impl LlamaServerRunner {
             self.stdout_drain = child.stdout.take().map(|r| BoundedDrain::start(r, 200));
             self.stderr_drain = child.stderr.take().map(|r| BoundedDrain::start(r, 200));
             self.child = Some(child);
+            self.http_pool = Some(HttpConnPool::new(&self.host, self.port));
 
             match self.wait_healthy(self.model.runtime.startup_timeout_s) {
                 Ok(()) => {
@@ -444,6 +447,13 @@ impl LlamaServerRunner {
         Err(format!(
             "Échec démarrage après {attempts} tentatives: {last_err}"
         ))
+    }
+
+    fn ensure_pool(&mut self) -> &mut HttpConnPool {
+        if self.http_pool.is_none() {
+            self.http_pool = Some(HttpConnPool::new(&self.host, self.port));
+        }
+        self.http_pool.as_mut().expect("pool initialized")
     }
 
     pub fn wait_healthy(&mut self, timeout_s: f64) -> Result<(), String> {
@@ -472,17 +482,10 @@ impl LlamaServerRunner {
                 .saturating_duration_since(Instant::now())
                 .as_secs_f64()
                 .clamp(0.05, 1.5);
-            match http_request(
-                &self.host,
-                self.port,
-                "GET",
-                "/health",
-                &[],
-                None,
-                rem,
-                rem,
-                65536,
-            ) {
+            match self
+                .ensure_pool()
+                .request("GET", "/health", &[], None, rem, rem, 65536)
+            {
                 Ok(resp) => {
                     if resp.status == 200 {
                         let body = String::from_utf8_lossy(&resp.body);
@@ -507,9 +510,7 @@ impl LlamaServerRunner {
                     } else if resp.status == 503 {
                         last_status = "503 loading".into();
                     } else if resp.status == 404 {
-                        if let Ok(mresp) = http_request(
-                            &self.host,
-                            self.port,
+                        if let Ok(mresp) = self.ensure_pool().request(
                             "GET",
                             "/v1/models",
                             &[],
@@ -578,6 +579,9 @@ impl LlamaServerRunner {
     }
 
     pub fn stop(&mut self) -> ResourceSnapshot {
+        if let Some(mut pool) = self.http_pool.take() {
+            pool.invalidate();
+        }
         if let Some(mon) = self.monitor.take() {
             self.last_snapshot = mon.stop();
         }
@@ -938,16 +942,17 @@ impl InferenceRunner for LlamaServerRunner {
                 );
             }
             let start_ns = monotonic_ns();
+            let req_to = self.model.runtime.request_timeout_s;
+            let idle_to = self.model.runtime.stream_idle_timeout_s;
+            let max_bytes = self.model.runtime.max_response_bytes;
             let resp = if stream {
-                match http_post_sse(
-                    &self.host,
-                    self.port,
+                match self.ensure_pool().post_sse(
                     "/v1/chat/completions",
                     &payload,
                     &hdrs,
-                    self.model.runtime.request_timeout_s,
-                    self.model.runtime.stream_idle_timeout_s,
-                    self.model.runtime.max_response_bytes,
+                    req_to,
+                    idle_to,
+                    max_bytes,
                 ) {
                     Ok(sse) => self.parse_sse_chat(sse),
                     Err(e) => {
@@ -993,16 +998,14 @@ impl InferenceRunner for LlamaServerRunner {
                     }
                 }
             } else {
-                match http_request(
-                    &self.host,
-                    self.port,
+                match self.ensure_pool().request(
                     "POST",
                     "/v1/chat/completions",
                     &hdrs,
                     Some(&payload),
-                    self.model.runtime.request_timeout_s,
-                    self.model.runtime.stream_idle_timeout_s,
-                    self.model.runtime.max_response_bytes,
+                    req_to,
+                    idle_to,
+                    max_bytes,
                 ) {
                     Ok(hr) => {
                         self.parse_json_chat(hr.status, &hr.body, hr.elapsed_ms, hr.rdtscp_cycles)
@@ -1096,16 +1099,17 @@ impl InferenceRunner for LlamaServerRunner {
         };
 
         let start_ns = monotonic_ns();
-        let hr = match http_request(
-            &self.host,
-            self.port,
+        let req_to = self.model.runtime.request_timeout_s;
+        let idle_to = self.model.runtime.stream_idle_timeout_s;
+        let max_bytes = self.model.runtime.max_response_bytes;
+        let hr = match self.ensure_pool().request(
             "POST",
             path,
             &hdrs,
             Some(&payload),
-            self.model.runtime.request_timeout_s,
-            self.model.runtime.stream_idle_timeout_s,
-            self.model.runtime.max_response_bytes,
+            req_to,
+            idle_to,
+            max_bytes,
         ) {
             Ok(r) => r,
             Err(e) => {

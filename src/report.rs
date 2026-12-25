@@ -2,95 +2,126 @@
 
 use crate::json::{self, JsonValue};
 use crate::report_charts::{
-    compute_pareto_frontier, escape_xml, render_latency_boxplot_svg, render_pareto_svg,
-    render_task_breakdown_svg, ParetoPoint,
+    compute_pareto_frontier, escape_xml, escape_xml_into, render_latency_boxplot_svg,
+    render_pareto_svg, render_task_breakdown_svg, ParetoPoint,
 };
 use crate::storage::BenchmarkStorage;
+use std::borrow::Cow;
 use std::collections::BTreeSet;
+use std::fmt::Write;
 use std::fs;
 use std::path::Path;
 
 pub const MAX_DIFF_CHARS: usize = 4000;
 
-fn truncate_display(text: &str, limit: usize) -> (String, bool, usize) {
+fn truncate_display(text: &str, limit: usize) -> (Cow<'_, str>, bool, usize) {
     let bytes = text.len();
-    if text.chars().count() <= limit {
-        (text.to_string(), false, bytes)
+    if bytes <= limit || text.chars().count() <= limit {
+        (Cow::Borrowed(text), false, bytes)
     } else {
-        (text.chars().take(limit).collect(), true, bytes)
+        let mut end = bytes;
+        for (i, (idx, _)) in text.char_indices().enumerate() {
+            if i == limit {
+                end = idx;
+                break;
+            }
+        }
+        (Cow::Borrowed(&text[..end]), true, bytes)
     }
 }
 
-fn fmt_pct(val: Option<f64>) -> String {
+#[inline]
+fn write_pct(out: &mut String, val: Option<f64>) {
     match val {
-        Some(v) if v.is_finite() => format!("{:.1}%", v * 100.0),
-        _ => "N/A".into(),
+        Some(v) if v.is_finite() => {
+            let _ = write!(out, "{:.1}%", v * 100.0);
+        }
+        _ => out.push_str("N/A"),
     }
 }
 
-fn fmt_f(val: Option<f64>, suffix: &str, digits: usize) -> String {
+#[inline]
+fn write_f(out: &mut String, val: Option<f64>, suffix: &str, digits: usize) {
     match val {
-        Some(v) if v.is_finite() => format!("{v:.digits$}{suffix}"),
-        _ => "N/A".into(),
+        Some(v) if v.is_finite() => {
+            let _ = write!(out, "{v:.digits$}{suffix}");
+        }
+        _ => out.push_str("N/A"),
     }
 }
 
-/// Diff côte à côte par LCS simple (borné en taille) avec échappement HTML intégral.
-pub fn build_side_by_side_diff_html(reference_text: &str, candidate_text: &str) -> String {
+/// Écrit le diff côte à côte directement dans `out` sans allocations intermédiaires par ligne.
+pub fn build_side_by_side_diff_html_into(
+    reference_text: &str,
+    candidate_text: &str,
+    out: &mut String,
+) {
     let (ref_disp, ref_trunc, ref_bytes) = truncate_display(reference_text, MAX_DIFF_CHARS);
     let (cand_disp, cand_trunc, cand_bytes) = truncate_display(candidate_text, MAX_DIFF_CHARS);
-    let ref_lines: Vec<&str> = if ref_disp.is_empty() {
-        vec![""]
-    } else {
-        ref_disp.lines().collect()
-    };
-    let cand_lines: Vec<&str> = if cand_disp.is_empty() {
-        vec![""]
-    } else {
-        cand_disp.lines().collect()
-    };
+    let mut ref_iter = ref_disp.lines();
+    let mut cand_iter = cand_disp.lines();
+    let mut ref_empty_pending = ref_disp.is_empty();
+    let mut cand_empty_pending = cand_disp.is_empty();
 
-    let max_len = ref_lines.len().max(cand_lines.len());
-    let mut rows = String::new();
-    for i in 0..max_len {
-        let l = ref_lines.get(i).copied().unwrap_or("");
-        let r = cand_lines.get(i).copied().unwrap_or("");
+    out.reserve(ref_disp.len() + cand_disp.len() + 256);
+    out.push_str(r#"<table class="diff-table"><thead><tr><th colspan="2">Référence / Meilleur modèle passant</th><th colspan="2">Sortie du modèle évalué</th></tr></thead><tbody>"#);
+    let mut i = 0usize;
+    loop {
+        let l_opt = if ref_empty_pending {
+            ref_empty_pending = false;
+            Some("")
+        } else {
+            ref_iter.next()
+        };
+        let r_opt = if cand_empty_pending {
+            cand_empty_pending = false;
+            Some("")
+        } else {
+            cand_iter.next()
+        };
+        if l_opt.is_none() && r_opt.is_none() {
+            break;
+        }
+        let l = l_opt.unwrap_or("");
+        let r = r_opt.unwrap_or("");
         let cls = if l == r {
             "diff-eq"
-        } else if i >= ref_lines.len() {
+        } else if l_opt.is_none() {
             "diff-ins"
-        } else if i >= cand_lines.len() {
+        } else if r_opt.is_none() {
             "diff-del"
         } else {
             "diff-rep"
         };
-        let lno = if i < ref_lines.len() {
-            (i + 1).to_string()
-        } else {
-            String::new()
-        };
-        let rno = if i < cand_lines.len() {
-            (i + 1).to_string()
-        } else {
-            String::new()
-        };
-        rows.push_str(&format!(
-            r#"<tr class="{cls}"><td class="ln">{lno}</td><td class="code">{}</td><td class="ln">{rno}</td><td class="code">{}</td></tr>"#,
-            escape_xml(l),
-            escape_xml(r)
-        ));
+        let _ = write!(out, r#"<tr class="{cls}"><td class="ln">"#);
+        if l_opt.is_some() {
+            let _ = write!(out, "{}", i + 1);
+        }
+        out.push_str(r#"</td><td class="code">"#);
+        escape_xml_into(l, out);
+        out.push_str(r#"</td><td class="ln">"#);
+        if r_opt.is_some() {
+            let _ = write!(out, "{}", i + 1);
+        }
+        out.push_str(r#"</td><td class="code">"#);
+        escape_xml_into(r, out);
+        out.push_str("</td></tr>");
+        i += 1;
     }
-
-    let note = if ref_trunc || cand_trunc {
-        format!(
+    out.push_str("</tbody></table>");
+    if ref_trunc || cand_trunc {
+        let _ = write!(
+            out,
             r#"<div class="diff-trunc-note">Sortie tronquée pour affichage (référence: {ref_bytes} o, candidat: {cand_bytes} o, limite: {MAX_DIFF_CHARS} caractères).</div>"#
-        )
-    } else {
-        String::new()
-    };
-    format!(
-        r#"<table class="diff-table"><thead><tr><th colspan="2">Référence / Meilleur modèle passant</th><th colspan="2">Sortie du modèle évalué</th></tr></thead><tbody>{rows}</tbody></table>{note}"#
-    )
+        );
+    }
+}
+
+/// Diff côte à côte par comparaison ligne à ligne (bornée en taille) avec échappement HTML intégral.
+pub fn build_side_by_side_diff_html(reference_text: &str, candidate_text: &str) -> String {
+    let mut out = String::with_capacity(reference_text.len() + candidate_text.len() + 256);
+    build_side_by_side_diff_html_into(reference_text, candidate_text, &mut out);
+    out
 }
 
 fn format_diagnostics(diags: Option<&JsonValue>) -> String {
@@ -244,28 +275,22 @@ const INLINE_JS: &str = r#"
 pub fn generate_html_report(analytics: &JsonValue) -> String {
     let run = analytics.get("run");
     let env = analytics.get("env");
-    let tasks: Vec<String> = analytics
+    let tasks: Vec<&str> = analytics
         .get("tasks")
         .and_then(JsonValue::as_array)
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
+        .map(|a| a.iter().filter_map(JsonValue::as_str).collect())
         .unwrap_or_default();
-    let models: Vec<JsonValue> = analytics
+    let models: &[JsonValue] = analytics
         .get("models")
         .and_then(JsonValue::as_array)
-        .map(|a| a.to_vec())
-        .unwrap_or_default();
-    let failed_qs: Vec<JsonValue> = analytics
+        .unwrap_or(&[]);
+    let failed_qs: &[JsonValue] = analytics
         .get("failed_questions")
         .and_then(JsonValue::as_array)
-        .map(|a| a.to_vec())
-        .unwrap_or_default();
+        .unwrap_or(&[]);
 
-    let mut p_in = Vec::new();
-    for m in &models {
+    let mut p_in = Vec::with_capacity(models.len());
+    for m in models {
         if let (Some(sc), Some(tps)) = (
             m.get("composite_score").and_then(JsonValue::as_f64),
             m.get("gen_tok_s_stats")
@@ -338,17 +363,19 @@ pub fn generate_html_report(analytics: &JsonValue) -> String {
         _ => "badge-fail",
     };
 
-    let mut task_headers = String::new();
+    let mut task_headers = String::with_capacity(tasks.len() * 64);
     for (idx, t) in tasks.iter().enumerate() {
-        task_headers.push_str(&format!(
-            r#"<th data-sort-col="{}" data-sort-type="num">{}</th>"#,
-            4 + idx,
-            escape_xml(t)
-        ));
+        let _ = write!(
+            task_headers,
+            r#"<th data-sort-col="{}" data-sort-type="num">"#,
+            4 + idx
+        );
+        escape_xml_into(t, &mut task_headers);
+        task_headers.push_str("</th>");
     }
     let base_after = 4 + tasks.len();
 
-    let mut sorted_models = models.clone();
+    let mut sorted_models: Vec<&JsonValue> = models.iter().collect();
     sorted_models.sort_by(|a, b| {
         let sa = a
             .get("composite_score")
@@ -361,7 +388,8 @@ pub fn generate_html_report(analytics: &JsonValue) -> String {
         sb.partial_cmp(&sa).unwrap_or(std::cmp::Ordering::Equal)
     });
 
-    let mut summary_rows = String::new();
+    let mut summary_rows = String::with_capacity(sorted_models.len() * 512);
+    let mut t_cells = String::with_capacity(tasks.len() * 64);
     for m in &sorted_models {
         let mid = m.get("model_id").and_then(JsonValue::as_str).unwrap_or("?");
         let quant = m
@@ -379,30 +407,31 @@ pub fn generate_html_report(analytics: &JsonValue) -> String {
             _ => "badge-fail",
         };
         let comp = m.get("composite_score").and_then(JsonValue::as_f64);
-        let comp_s = comp.map(|v| format!("{v:.6}")).unwrap_or_default();
-        let mut t_cells = String::new();
+        t_cells.clear();
         for t in &tasks {
             let tinfo = m.get("tasks").and_then(|tm| tm.get(t));
             let sc = tinfo
                 .and_then(|ti| ti.get("mean_score"))
                 .and_then(JsonValue::as_f64);
-            let sv = sc.map(|v| format!("{v:.6}")).unwrap_or_default();
-            let txt = if t == "perplexity" {
+            t_cells.push_str(r#"<td class="num" data-sort-val=""#);
+            if let Some(v) = sc {
+                let _ = write!(t_cells, "{v:.6}");
+            }
+            t_cells.push_str(r#"">"#);
+            if *t == "perplexity" {
                 if let Some(ppl) = tinfo
                     .and_then(|ti| ti.get("mean_perplexity"))
                     .and_then(JsonValue::as_f64)
                 {
-                    format!("{} (PPL {ppl:.2})", fmt_pct(sc))
+                    write_pct(&mut t_cells, sc);
+                    let _ = write!(t_cells, " (PPL {ppl:.2})");
                 } else {
-                    fmt_pct(sc)
+                    write_pct(&mut t_cells, sc);
                 }
             } else {
-                fmt_pct(sc)
-            };
-            t_cells.push_str(&format!(
-                r#"<td class="num" data-sort-val="{sv}">{}</td>"#,
-                escape_xml(&txt)
-            ));
+                write_pct(&mut t_cells, sc);
+            }
+            t_cells.push_str("</td>");
         }
         let p_badge = if pareto_ids.contains(mid) {
             r#" <span class="badge badge-ok">Pareto</span>"#
@@ -432,65 +461,81 @@ pub fn generate_html_report(analytics: &JsonValue) -> String {
             .and_then(JsonValue::as_i64)
             .unwrap_or(0);
 
-        summary_rows.push_str(&format!(
-            r#"<tr><td data-sort-val="{mid_e}"><strong>{mid_e}</strong>{p_badge}<div class="subtitle mono">{path_e}</div></td><td data-sort-val="{q_e}">{q_e}</td><td data-sort-val="{st_e}"><span class="badge {st_cls}">{st_e}</span></td><td class="num" data-sort-val="{comp_s}"><strong>{comp_txt}</strong></td>{t_cells}<td class="num" data-sort-val="{gs}">{gt}</td><td class="num" data-sort-val="{ps}">{pt}</td><td class="num" data-sort-val="{ts}">{tt}</td><td class="num" data-sort-val="{rs}">{rt}</td><td class="num" data-sort-val="{vs}">{vt}</td><td class="num" data-sort-val="{errs}">{errs}</td><td class="num" data-sort-val="{restarts}">{restarts}</td></tr>"#,
-            mid_e = escape_xml(mid),
-            path_e = escape_xml(mpath),
-            q_e = escape_xml(quant),
-            st_e = escape_xml(mst),
-            comp_txt = escape_xml(&fmt_pct(comp)),
-            gs = gen_p50.map(|v| format!("{v:.3}")).unwrap_or_default(),
-            gt = escape_xml(&fmt_f(gen_p50, " tok/s", 1)),
-            ps = prm_p50.map(|v| format!("{v:.3}")).unwrap_or_default(),
-            pt = escape_xml(&fmt_f(prm_p50, " tok/s", 1)),
-            ts = ttft_p50.map(|v| format!("{v:.3}")).unwrap_or_default(),
-            tt = escape_xml(&fmt_f(ttft_p50, " ms", 1)),
-            rs = ram.map(|v| format!("{v:.3}")).unwrap_or_default(),
-            rt = escape_xml(&fmt_f(ram, " Mo", 1)),
-            vs = vram.map(|v| format!("{v:.3}")).unwrap_or_default(),
-            vt = escape_xml(&fmt_f(vram, " Mo", 0)),
-        ));
+        let mid_e = escape_xml(mid);
+        let path_e = escape_xml(mpath);
+        let q_e = escape_xml(quant);
+        let st_e = escape_xml(mst);
+        let _ = write!(
+            summary_rows,
+            r#"<tr><td data-sort-val="{mid_e}"><strong>{mid_e}</strong>{p_badge}<div class="subtitle mono">{path_e}</div></td><td data-sort-val="{q_e}">{q_e}</td><td data-sort-val="{st_e}"><span class="badge {st_cls}">{st_e}</span></td><td class="num" data-sort-val=""#
+        );
+        if let Some(v) = comp {
+            let _ = write!(summary_rows, "{v:.6}");
+        }
+        summary_rows.push_str(r#""><strong>"#);
+        write_pct(&mut summary_rows, comp);
+        summary_rows.push_str("</strong></td>");
+        summary_rows.push_str(&t_cells);
+        for (val, suffix, digits) in [
+            (gen_p50, " tok/s", 1),
+            (prm_p50, " tok/s", 1),
+            (ttft_p50, " ms", 1),
+            (ram, " Mo", 1),
+            (vram, " Mo", 0),
+        ] {
+            summary_rows.push_str(r#"<td class="num" data-sort-val=""#);
+            if let Some(v) = val {
+                let _ = write!(summary_rows, "{v:.3}");
+            }
+            summary_rows.push_str(r#"">"#);
+            write_f(&mut summary_rows, val, suffix, digits);
+            summary_rows.push_str("</td>");
+        }
+        let _ = write!(
+            summary_rows,
+            r#"<td class="num" data-sort-val="{errs}">{errs}</td><td class="num" data-sort-val="{restarts}">{restarts}</td></tr>"#
+        );
     }
 
-    let pareto_svg = render_pareto_svg(&models);
-    let task_svg = render_task_breakdown_svg(&models, &tasks);
+    let task_strings: Vec<String> = tasks.iter().map(|s| (*s).to_string()).collect();
+    let pareto_svg = render_pareto_svg(models);
+    let task_svg = render_task_breakdown_svg(models, &task_strings);
     let ttft_svg = render_latency_boxplot_svg(
-        &models,
+        models,
         "ttft_stats",
         "ttft_samples",
         "Distribution TTFT (ms)",
     );
     let lat_svg = render_latency_boxplot_svg(
-        &models,
+        models,
         "latency_stats",
         "latency_samples",
         "Distribution latence totale (ms)",
     );
 
-    let task_opts: String = tasks
-        .iter()
-        .map(|t| {
-            format!(
-                r#"<option value="{}">{}</option>"#,
-                escape_xml(t),
-                escape_xml(t)
-            )
-        })
-        .collect();
-    let model_opts: String = models
-        .iter()
-        .map(|m| {
-            let mid = m.get("model_id").and_then(JsonValue::as_str).unwrap_or("");
-            format!(
-                r#"<option value="{}">{}</option>"#,
-                escape_xml(mid),
-                escape_xml(mid)
-            )
-        })
-        .collect();
+    let mut task_opts = String::with_capacity(tasks.len() * 48);
+    for t in &tasks {
+        task_opts.push_str(r#"<option value=""#);
+        escape_xml_into(t, &mut task_opts);
+        task_opts.push_str(r#"">"#);
+        escape_xml_into(t, &mut task_opts);
+        task_opts.push_str("</option>");
+    }
+    let mut model_opts = String::with_capacity(models.len() * 48);
+    for m in models {
+        let mid = m.get("model_id").and_then(JsonValue::as_str).unwrap_or("");
+        model_opts.push_str(r#"<option value=""#);
+        escape_xml_into(mid, &mut model_opts);
+        model_opts.push_str(r#"">"#);
+        escape_xml_into(mid, &mut model_opts);
+        model_opts.push_str("</option>");
+    }
 
-    let mut diff_cards = String::new();
-    for q in &failed_qs {
+    let mut diff_cards = String::with_capacity(failed_qs.len() * 768);
+    let mut blocks = String::with_capacity(1024);
+    let mut failed_mids: Vec<&str> = Vec::new();
+    let mut search_blob = String::with_capacity(256);
+    for q in failed_qs {
         let tn = q.get("task_name").and_then(JsonValue::as_str).unwrap_or("");
         let iid = q.get("item_id").and_then(JsonValue::as_str).unwrap_or("");
         let prompt = q.get("prompt").and_then(JsonValue::as_str).unwrap_or("");
@@ -511,32 +556,32 @@ pub fn generate_html_report(analytics: &JsonValue) -> String {
             .map(|(mid, md)| {
                 (
                     md.get("output").and_then(JsonValue::as_str).unwrap_or(""),
-                    format!("Modèle passant ({mid})"),
+                    Cow::Owned(format!("Modèle passant ({mid})")),
                 )
             })
-            .unwrap_or_else(|| (expected, "Attendu (référence)".into()));
+            .unwrap_or_else(|| (expected, Cow::Borrowed("Attendu (référence)")));
 
-        let mut failed_mids = Vec::new();
-        let mut blocks = String::new();
+        failed_mids.clear();
+        blocks.clear();
         for (mid, md) in per_m {
             let ok = md.get("passed").and_then(JsonValue::as_bool) == Some(true)
                 && md.get("status").and_then(JsonValue::as_str) == Some("completed");
             if ok {
                 continue;
             }
-            failed_mids.push(mid.clone());
+            failed_mids.push(mid.as_str());
             let diag_txt = format_diagnostics(md.get("diagnostics"));
             let err_txt = md
                 .get("error_message")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("");
             let out_s = md.get("output").and_then(JsonValue::as_str).unwrap_or("");
-            let cand_text = if !out_s.is_empty() {
-                out_s.to_string()
+            let cand_cow: Cow<'_, str> = if !out_s.is_empty() {
+                Cow::Borrowed(out_s)
             } else if !err_txt.is_empty() {
-                format!("[AUCUNE SORTIE — {err_txt}]")
+                Cow::Owned(format!("[AUCUNE SORTIE — {err_txt}]"))
             } else {
-                "[VIDE]".into()
+                Cow::Borrowed("[VIDE]")
             };
             let st_s = md
                 .get("status")
@@ -546,49 +591,79 @@ pub fn generate_html_report(analytics: &JsonValue) -> String {
                 .get("error_category")
                 .and_then(JsonValue::as_str)
                 .unwrap_or("none");
-            let cat_badge = if cat_s != "none" {
-                format!(
-                    r#" <span class="badge badge-warn">{}</span>"#,
-                    escape_xml(cat_s)
-                )
-            } else {
-                String::new()
-            };
-            let diag_div = if !diag_txt.is_empty() {
-                format!(r#"<div class="diff-meta">{}</div>"#, escape_xml(&diag_txt))
-            } else {
-                String::new()
-            };
-            let err_div = if !err_txt.is_empty() {
-                format!(
-                    r#"<div class="diff-meta">erreur={}</div>"#,
-                    escape_xml(err_txt)
-                )
-            } else {
-                String::new()
-            };
-            blocks.push_str(&format!(
-                r#"<div class="model-diff-block"><div><strong>{}</strong> <span class="badge badge-fail">{}</span>{cat_badge} <span class="subtitle">score={} · TTFT={}</span></div>{diag_div}{err_div}{}</div>"#,
-                escape_xml(mid),
-                escape_xml(st_s),
-                escape_xml(&fmt_pct(md.get("score").and_then(JsonValue::as_f64))),
-                escape_xml(&fmt_f(md.get("ttft_ms").and_then(JsonValue::as_f64), " ms", 1)),
-                build_side_by_side_diff_html(ref_text, &cand_text)
-            ));
+            blocks.push_str(r#"<div class="model-diff-block"><div><strong>"#);
+            escape_xml_into(mid, &mut blocks);
+            blocks.push_str(r#"</strong> <span class="badge badge-fail">"#);
+            escape_xml_into(st_s, &mut blocks);
+            blocks.push_str("</span>");
+            if cat_s != "none" {
+                blocks.push_str(r#" <span class="badge badge-warn">"#);
+                escape_xml_into(cat_s, &mut blocks);
+                blocks.push_str("</span>");
+            }
+            blocks.push_str(r#" <span class="subtitle">score="#);
+            write_pct(&mut blocks, md.get("score").and_then(JsonValue::as_f64));
+            blocks.push_str(" · TTFT=");
+            write_f(
+                &mut blocks,
+                md.get("ttft_ms").and_then(JsonValue::as_f64),
+                " ms",
+                1,
+            );
+            blocks.push_str("</span></div>");
+            if !diag_txt.is_empty() {
+                blocks.push_str(r#"<div class="diff-meta">"#);
+                escape_xml_into(&diag_txt, &mut blocks);
+                blocks.push_str("</div>");
+            }
+            if !err_txt.is_empty() {
+                blocks.push_str(r#"<div class="diff-meta">erreur="#);
+                escape_xml_into(err_txt, &mut blocks);
+                blocks.push_str("</div>");
+            }
+            build_side_by_side_diff_html_into(ref_text, &cand_cow, &mut blocks);
+            blocks.push_str("</div>");
         }
-        let search_blob = format!("{tn} {iid} {prompt} {}", failed_mids.join(" "));
-        let short_prompt: String = prompt.chars().take(1200).collect();
-        diff_cards.push_str(&format!(
-            r#"<details class="diff-card" data-task="{tn_e}" data-failed-models="{fm_e}" data-search="{sb_e}"><summary><span>[{tn_e}] <strong>{iid_e}</strong> — {fml_e}</span><span class="badge badge-fail">{cnt} échec(s)</span></summary><div class="diff-body"><div class="diff-meta">Source : {rl_e}</div><div class="diff-prompt"><strong>Prompt :</strong> {pr_e}</div>{blocks}</div></details>"#,
-            tn_e = escape_xml(tn),
-            fm_e = escape_xml(&failed_mids.join(",")),
-            sb_e = escape_xml(&search_blob),
-            iid_e = escape_xml(iid),
-            fml_e = escape_xml(&failed_mids.join(", ")),
-            cnt = failed_mids.len(),
-            rl_e = escape_xml(&ref_label),
-            pr_e = escape_xml(&short_prompt),
-        ));
+        let (short_prompt, _, _) = truncate_display(prompt, 1200);
+        search_blob.clear();
+        let _ = write!(search_blob, "{tn} {iid} {prompt}");
+        for fm in &failed_mids {
+            search_blob.push(' ');
+            search_blob.push_str(fm);
+        }
+        diff_cards.push_str(r#"<details class="diff-card" data-task=""#);
+        escape_xml_into(tn, &mut diff_cards);
+        diff_cards.push_str(r#"" data-failed-models=""#);
+        for (i, fm) in failed_mids.iter().enumerate() {
+            if i > 0 {
+                diff_cards.push(',');
+            }
+            escape_xml_into(fm, &mut diff_cards);
+        }
+        diff_cards.push_str(r#"" data-search=""#);
+        escape_xml_into(&search_blob, &mut diff_cards);
+        diff_cards.push_str(r#""><summary><span>["#);
+        escape_xml_into(tn, &mut diff_cards);
+        diff_cards.push_str("] <strong>");
+        escape_xml_into(iid, &mut diff_cards);
+        diff_cards.push_str("</strong> — ");
+        for (i, fm) in failed_mids.iter().enumerate() {
+            if i > 0 {
+                diff_cards.push_str(", ");
+            }
+            escape_xml_into(fm, &mut diff_cards);
+        }
+        let _ = write!(
+            diff_cards,
+            r#"</span><span class="badge badge-fail">{} échec(s)</span></summary><div class="diff-body"><div class="diff-meta">Source : "#,
+            failed_mids.len()
+        );
+        escape_xml_into(&ref_label, &mut diff_cards);
+        diff_cards.push_str(r#"</div><div class="diff-prompt"><strong>Prompt :</strong> "#);
+        escape_xml_into(&short_prompt, &mut diff_cards);
+        diff_cards.push_str("</div>");
+        diff_cards.push_str(&blocks);
+        diff_cards.push_str("</div></details>");
     }
     let diffs_html = if diff_cards.is_empty() {
         r#"<p class="subtitle">Aucun échec ni divergence détectée sur l'ensemble du run.</p>"#
@@ -603,15 +678,21 @@ pub fn generate_html_report(analytics: &JsonValue) -> String {
     meta_map.insert("env".into(), env.cloned().unwrap_or(JsonValue::Null));
     let repro_json = JsonValue::Object(meta_map).to_html_safe_json();
 
-    let best_val = best_model
-        .map(|(v, _)| fmt_pct(Some(v)))
-        .unwrap_or_else(|| "N/A".into());
+    let mut best_val = String::with_capacity(12);
+    if let Some((v, _)) = best_model {
+        write_pct(&mut best_val, Some(v));
+    } else {
+        best_val.push_str("N/A");
+    }
     let best_name = best_model
         .and_then(|(_, m)| m.get("model_id").and_then(JsonValue::as_str))
         .unwrap_or("");
-    let fast_val = fastest_model
-        .map(|(v, _)| fmt_f(Some(v), " tok/s", 1))
-        .unwrap_or_else(|| "N/A".into());
+    let mut fast_val = String::with_capacity(16);
+    if let Some((v, _)) = fastest_model {
+        write_f(&mut fast_val, Some(v), " tok/s", 1);
+    } else {
+        fast_val.push_str("N/A");
+    }
     let fast_name = fastest_model
         .and_then(|(_, m)| m.get("model_id").and_then(JsonValue::as_str))
         .unwrap_or("");

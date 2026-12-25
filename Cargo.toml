@@ -1,6 +1,6 @@
 [package]
 name = "llamabench"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Zero-dependency Rust + x86_64 Assembly CLI orchestrator for benchmarking GGUF checkpoints, quantizations, and LoRA adapters via llama.cpp."
 
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [profile.release]
 opt-level = 3
-lto = "thin"
+lto = "fat"
 codegen-units = 1
+strip = "symbols"
 panic = "unwind"

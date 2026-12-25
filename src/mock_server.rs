@@ -1,10 +1,14 @@
 //! Serveur HTTP mock OpenAI/llama.cpp compatible en Rust natif (zéro dépendance, hooks d'injection de pannes).
 
+use crate::http_client::find_double_crlf;
 use crate::json::{self, JsonValue};
-use crate::sys_asm::{exit_immediate, fnv1a64, install_stop_signal_handlers, stop_requested};
+use crate::sys_asm::{
+    exit_immediate, fnv1a64, install_stop_signal_handlers, poll_fd, stop_requested,
+};
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -407,7 +411,13 @@ impl MockState {
     }
 }
 
-fn send_json(stream: &mut TcpStream, status: u16, payload: &JsonValue, allow_nonfinite: bool) {
+fn send_json_ka(
+    stream: &mut TcpStream,
+    status: u16,
+    payload: &JsonValue,
+    allow_nonfinite: bool,
+    keep_alive: bool,
+) -> bool {
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -421,13 +431,20 @@ fn send_json(stream: &mut TcpStream, status: u16, payload: &JsonValue, allow_non
     } else {
         payload.to_json_string()
     };
+    let ka_eff = keep_alive && status < 500;
+    let conn = if ka_eff { "keep-alive" } else { "close" };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n",
         body.len()
     );
-    let _ = stream.write_all(head.as_bytes());
-    let _ = stream.write_all(body.as_bytes());
+    if stream.write_all(head.as_bytes()).is_err() {
+        return false;
+    }
+    if stream.write_all(body.as_bytes()).is_err() {
+        return false;
+    }
     let _ = stream.flush();
+    ka_eff
 }
 
 fn compute_logprobs(
@@ -477,12 +494,10 @@ fn compute_logprobs(
 
 type ParsedHttpRequest = (String, String, BTreeMap<String, String>, Vec<u8>);
 
-fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let mut buf = Vec::new();
+fn read_http_request_buf(stream: &mut TcpStream, buf: &mut Vec<u8>) -> Option<ParsedHttpRequest> {
     let mut tmp = [0u8; 4096];
     let sep = loop {
-        if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(p) = find_double_crlf(buf) {
             break p;
         }
         if buf.len() > 65536 {
@@ -513,23 +528,66 @@ fn read_http_request(stream: &mut TcpStream) -> Option<ParsedHttpRequest> {
         .get("content-length")
         .and_then(|s| s.parse().ok())
         .unwrap_or(0);
-    let mut body = buf[sep + 4..].to_vec();
-    while body.len() < cl && body.len() < 4 * 1024 * 1024 {
-        let want = (cl - body.len()).min(tmp.len());
+    if cl > 4 * 1024 * 1024 {
+        return None;
+    }
+    let body_start = sep + 4;
+    let total_needed = body_start + cl;
+    while buf.len() < total_needed {
+        let want = (total_needed - buf.len()).min(tmp.len());
         let n = stream.read(&mut tmp[..want]).ok()?;
         if n == 0 {
-            break;
+            return None;
         }
-        body.extend_from_slice(&tmp[..n]);
+        buf.extend_from_slice(&tmp[..n]);
     }
-    body.truncate(cl);
+    let body = buf[body_start..total_needed].to_vec();
+    if total_needed == buf.len() {
+        buf.clear();
+    } else {
+        let rem = buf.len() - total_needed;
+        buf.copy_within(total_needed.., 0);
+        buf.truncate(rem);
+    }
     Some((method, path, headers, body))
 }
 
 fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
-    let Some((method, path, headers, body_bytes)) = read_http_request(&mut stream) else {
-        return;
-    };
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::with_capacity(2048);
+    while !stop_requested() {
+        let Some((method, path, headers, body_bytes)) =
+            read_http_request_buf(&mut stream, &mut buf)
+        else {
+            break;
+        };
+        let keep_alive = !headers
+            .get("connection")
+            .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+        if !handle_single_request(
+            &mut stream,
+            &state,
+            &method,
+            &path,
+            &headers,
+            &body_bytes,
+            keep_alive,
+        ) {
+            break;
+        }
+    }
+}
+
+fn handle_single_request(
+    stream: &mut TcpStream,
+    state: &Arc<MockState>,
+    method: &str,
+    path: &str,
+    headers: &BTreeMap<String, String>,
+    body_bytes: &[u8],
+    keep_alive: bool,
+) -> bool {
     let hdr = |name: &str| -> String {
         headers
             .get(&format!("x-mock-{}", name.to_ascii_lowercase()))
@@ -542,13 +600,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
             let mut m = BTreeMap::new();
             if state.next_health_is_503() {
                 m.insert("status".into(), JsonValue::Str("loading model".into()));
-                send_json(&mut stream, 503, &JsonValue::Object(m), false);
+                return send_json_ka(stream, 503, &JsonValue::Object(m), false, keep_alive);
             } else {
                 m.insert("status".into(), JsonValue::Str("ok".into()));
                 m.insert("profile".into(), JsonValue::Str(state.cfg.profile.clone()));
-                send_json(&mut stream, 200, &JsonValue::Object(m), false);
+                return send_json_ka(stream, 200, &JsonValue::Object(m), false, keep_alive);
             }
-            return;
         }
         if path.starts_with("/v1/models") {
             let mut entry = BTreeMap::new();
@@ -560,20 +617,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
                 "data".into(),
                 JsonValue::Array(vec![JsonValue::Object(entry)]),
             );
-            send_json(&mut stream, 200, &JsonValue::Object(m), false);
-            return;
+            return send_json_ka(stream, 200, &JsonValue::Object(m), false, keep_alive);
         }
         let mut m = BTreeMap::new();
         m.insert("error".into(), JsonValue::Str("not found".into()));
-        send_json(&mut stream, 404, &JsonValue::Object(m), false);
-        return;
+        return send_json_ka(stream, 404, &JsonValue::Object(m), false, keep_alive);
     }
 
     if method != "POST" {
         let mut m = BTreeMap::new();
         m.insert("error".into(), JsonValue::Str("method not allowed".into()));
-        send_json(&mut stream, 404, &JsonValue::Object(m), false);
-        return;
+        return send_json_ka(stream, 404, &JsonValue::Object(m), false, keep_alive);
     }
 
     let (req_num, is_first) = state.record_inference();
@@ -594,8 +648,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
             "error".into(),
             JsonValue::Str(format!("injected http {err_code}")),
         );
-        send_json(&mut stream, err_code, &JsonValue::Object(m), false);
-        return;
+        return send_json_ka(stream, err_code, &JsonValue::Object(m), false, false);
     }
 
     if state.cfg.malformed_json || hdr("malformed-json") == "1" {
@@ -607,18 +660,17 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
         let _ = stream.write_all(head.as_bytes());
         let _ = stream.write_all(raw);
         let _ = stream.flush();
-        return;
+        return false;
     }
 
-    let body_str = String::from_utf8_lossy(&body_bytes);
+    let body_str = String::from_utf8_lossy(body_bytes);
     let Ok(body) = json::parse_strict(&body_str) else {
         let mut m = BTreeMap::new();
         m.insert(
             "error".into(),
             JsonValue::Str("invalid json request".into()),
         );
-        send_json(&mut stream, 400, &JsonValue::Object(m), false);
-        return;
+        return send_json_ka(stream, 400, &JsonValue::Object(m), false, false);
     };
 
     let prof = profile_params(&state.cfg.profile);
@@ -734,13 +786,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
             );
             resp.insert("usage".into(), JsonValue::Object(usage));
             resp.insert("timings".into(), JsonValue::Object(timings));
-            send_json(&mut stream, 200, &JsonValue::Object(resp), false);
-            return;
+            return send_json_ka(stream, 200, &JsonValue::Object(resp), false, keep_alive);
         }
 
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n";
         if stream.write_all(head.as_bytes()).is_err() {
-            return;
+            return false;
         }
         let _ = stream.flush();
         thread::sleep(Duration::from_secs_f64((ttft_ms / 1000.0).max(0.0)));
@@ -760,13 +811,13 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
             );
             let line = format!("data: {}\n\n", JsonValue::Object(ev).to_json_string());
             if stream.write_all(line.as_bytes()).is_err() || stream.flush().is_err() {
-                return;
+                return false;
             }
             if stall_after > 0 && idx + 1 >= stall_after {
                 thread::sleep(Duration::from_millis(state.cfg.stall_ms));
             }
             if truncate && idx + 1 >= half {
-                return;
+                return false;
             }
             let step_ms = tok_ms.min(15.0);
             if step_ms > 0.0 {
@@ -791,7 +842,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
         );
         let _ = stream.write_all(line.as_bytes());
         let _ = stream.flush();
-        return;
+        return false;
     }
 
     if path.starts_with("/v1/completions") {
@@ -856,8 +907,7 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
             JsonValue::Array(vec![JsonValue::Object(ch)]),
         );
         resp.insert("timings".into(), JsonValue::Object(timings));
-        send_json(&mut stream, 200, &JsonValue::Object(resp), true);
-        return;
+        return send_json_ka(stream, 200, &JsonValue::Object(resp), true, keep_alive);
     }
 
     if path.starts_with("/completion") {
@@ -895,13 +945,12 @@ fn handle_client(mut stream: TcpStream, state: Arc<MockState>) {
         resp.insert("stop".into(), JsonValue::Bool(true));
         resp.insert("completion_probabilities".into(), JsonValue::Array(cp));
         resp.insert("timings".into(), JsonValue::Object(timings));
-        send_json(&mut stream, 200, &JsonValue::Object(resp), false);
-        return;
+        return send_json_ka(stream, 200, &JsonValue::Object(resp), false, keep_alive);
     }
 
     let mut m = BTreeMap::new();
     m.insert("error".into(), JsonValue::Str("unknown endpoint".into()));
-    send_json(&mut stream, 404, &JsonValue::Object(m), false);
+    send_json_ka(stream, 404, &JsonValue::Object(m), false, keep_alive)
 }
 
 pub fn parse_mock_args(args: &[String]) -> Result<MockConfig, String> {
@@ -1039,6 +1088,7 @@ pub fn run_mock_server_cli(args: &[String]) -> i32 {
     };
     let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(cfg.port);
     let _ = listener.set_nonblocking(true);
+    let listen_fd = listener.as_raw_fd();
     println!("MOCK_READY port={actual_port} profile={}", cfg.profile);
     let _ = std::io::stdout().flush();
 
@@ -1048,17 +1098,18 @@ pub fn run_mock_server_cli(args: &[String]) -> i32 {
     });
 
     while !stop_requested() {
-        match listener.accept() {
-            Ok((stream, _)) => {
-                let _ = stream.set_nonblocking(false);
-                let st = Arc::clone(&state);
-                thread::spawn(move || handle_client(stream, st));
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                thread::sleep(Duration::from_millis(15));
-            }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(15));
+        let ready = poll_fd(listen_fd, 50);
+        if ready > 0 {
+            loop {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let st = Arc::clone(&state);
+                        thread::spawn(move || handle_client(stream, st));
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => break,
+                }
             }
         }
     }

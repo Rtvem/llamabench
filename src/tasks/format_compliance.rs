@@ -4,7 +4,7 @@ use crate::json::{self, JsonValue, MAX_JSON_DEPTH};
 use crate::types::{
     ErrorCategory, EvaluationResult, InferenceRunner, ItemStatus, SamplingParams, TaskItem,
 };
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, HashSet};
 
 #[derive(Debug, Clone)]
 pub struct FormatValidationResult {
@@ -60,35 +60,81 @@ fn json_type_matches(value: &JsonValue, expected: &str) -> bool {
     }
 }
 
-fn canonical_key(value: &JsonValue) -> String {
+fn canonical_key_into(value: &JsonValue, out: &mut String) {
+    use std::fmt::Write;
     match value {
-        JsonValue::Null => "null".into(),
-        JsonValue::Bool(b) => format!("bool:{b}"),
-        JsonValue::Int(i) => format!("int:{i}"),
+        JsonValue::Null => out.push_str("null"),
+        JsonValue::Bool(b) => out.push_str(if *b { "bool:true" } else { "bool:false" }),
+        JsonValue::Int(i) => {
+            let _ = write!(out, "int:{i}");
+        }
         JsonValue::Float(f) => {
             if f.fract() == 0.0 && f.is_finite() && f.abs() < (i64::MAX as f64) {
-                format!("int:{}", *f as i64)
+                let _ = write!(out, "int:{}", *f as i64);
             } else {
-                format!("float:{f:?}")
+                let _ = write!(out, "float:{f:?}");
             }
         }
-        JsonValue::Str(s) => format!("str:{}", value.to_json_string().len().to_string() + ":" + s),
+        JsonValue::Str(s) => {
+            let _ = write!(out, "str:{}:{s}", s.len());
+        }
         JsonValue::Array(arr) => {
-            let parts: Vec<String> = arr.iter().map(canonical_key).collect();
-            format!("arr:[{}]", parts.join(","))
+            out.push_str("arr:[");
+            for (i, v) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                canonical_key_into(v, out);
+            }
+            out.push(']');
         }
         JsonValue::Object(map) => {
-            let parts: Vec<String> = map
-                .iter()
-                .map(|(k, v)| format!("{k:?}:{}", canonical_key(v)))
-                .collect();
-            format!("obj:{{{}}}", parts.join(","))
+            out.push_str("obj:{");
+            for (i, (k, v)) in map.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                let _ = write!(out, "{}:{k}:", k.len());
+                canonical_key_into(v, out);
+            }
+            out.push('}');
         }
     }
 }
 
 fn json_equal(a: &JsonValue, b: &JsonValue) -> bool {
-    canonical_key(a) == canonical_key(b)
+    match (a, b) {
+        (JsonValue::Null, JsonValue::Null) => true,
+        (JsonValue::Bool(x), JsonValue::Bool(y)) => x == y,
+        (JsonValue::Int(x), JsonValue::Int(y)) => x == y,
+        (JsonValue::Float(x), JsonValue::Float(y)) => {
+            if x.fract() == 0.0
+                && y.fract() == 0.0
+                && x.is_finite()
+                && y.is_finite()
+                && x.abs() < (i64::MAX as f64)
+                && y.abs() < (i64::MAX as f64)
+            {
+                (*x as i64) == (*y as i64)
+            } else {
+                x.to_bits() == y.to_bits() || (*x == 0.0 && *y == 0.0)
+            }
+        }
+        (JsonValue::Int(i), JsonValue::Float(f)) | (JsonValue::Float(f), JsonValue::Int(i)) => {
+            f.fract() == 0.0 && f.is_finite() && f.abs() < (i64::MAX as f64) && (*f as i64) == *i
+        }
+        (JsonValue::Str(x), JsonValue::Str(y)) => x == y,
+        (JsonValue::Array(x), JsonValue::Array(y)) => {
+            x.len() == y.len() && x.iter().zip(y.iter()).all(|(a, b)| json_equal(a, b))
+        }
+        (JsonValue::Object(x), JsonValue::Object(y)) => {
+            x.len() == y.len()
+                && x.iter()
+                    .zip(y.iter())
+                    .all(|((kx, vx), (ky, vy))| kx == ky && json_equal(vx, vy))
+        }
+        _ => false,
+    }
 }
 
 fn is_leap_year(y: i32) -> bool {
@@ -544,13 +590,27 @@ pub fn validate_json_schema(
             }
         }
         if schema.get("uniqueItems").and_then(JsonValue::as_bool) == Some(true) {
-            let mut seen = BTreeSet::new();
-            for (idx, item) in arr.iter().enumerate() {
-                let k = canonical_key(item);
-                if !seen.insert(k) {
-                    errors.push(format!(
-                        "{path}[{idx}]: élément dupliqué (uniqueItems violé)"
-                    ));
+            if arr.len() <= 16 {
+                for (idx, item) in arr.iter().enumerate() {
+                    if arr[..idx].iter().any(|prev| json_equal(prev, item)) {
+                        errors.push(format!(
+                            "{path}[{idx}]: élément dupliqué (uniqueItems violé)"
+                        ));
+                    }
+                }
+            } else {
+                let mut seen: HashSet<String> = HashSet::with_capacity(arr.len());
+                let mut key_buf = String::with_capacity(64);
+                for (idx, item) in arr.iter().enumerate() {
+                    key_buf.clear();
+                    canonical_key_into(item, &mut key_buf);
+                    if !seen.contains(key_buf.as_str()) {
+                        seen.insert(key_buf.clone());
+                    } else {
+                        errors.push(format!(
+                            "{path}[{idx}]: élément dupliqué (uniqueItems violé)"
+                        ));
+                    }
                 }
             }
         }

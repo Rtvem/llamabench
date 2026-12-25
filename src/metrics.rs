@@ -55,6 +55,79 @@ pub fn compute_distribution_stats(values: &[f64]) -> DistributionStats {
     }
 }
 
+fn page_size_mb() -> f64 {
+    static PAGE_MB: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *PAGE_MB.get_or_init(|| {
+        extern "C" {
+            fn sysconf(name: i32) -> i64;
+        }
+        const SC_PAGESIZE: i32 = 30;
+        let ps = unsafe { sysconf(SC_PAGESIZE) };
+        let bytes = if ps > 0 { ps as f64 } else { 4096.0 };
+        bytes / (1024.0 * 1024.0)
+    })
+}
+
+/// Lit `/proc/<pid>/stat` en un seul syscall `read` sur tampon pile (512 octets).
+/// Retourne `(rss_mb, state_char)`.
+fn read_proc_stat_fast(pid: i32) -> Option<(f64, char)> {
+    use std::io::Read;
+    let mut path_buf = [0u8; 32];
+    let path_str = {
+        use std::io::Write;
+        let mut cursor = &mut path_buf[..];
+        write!(cursor, "/proc/{pid}/stat").ok()?;
+        let written = 32 - cursor.len();
+        std::str::from_utf8(&path_buf[..written]).ok()?
+    };
+    let mut f = fs::File::open(path_str).ok()?;
+    let mut buf = [0u8; 512];
+    let n = f.read(&mut buf).ok()?;
+    if n == 0 {
+        return None;
+    }
+    let slice = &buf[..n];
+    // Le nom `comm` entre parenthèses peut contenir des espaces ou parenthèses.
+    let close_paren = slice.iter().rposition(|&b| b == b')')?;
+    let after = slice.get(close_paren + 2..)?;
+    let state = (*after.first()?) as char;
+    if state == 'Z' {
+        return Some((0.0, 'Z'));
+    }
+    // Champs après `state` (champ 3): saute les champs 4..=23 pour lire le champ 24 (RSS en pages).
+    let mut pos = 1usize;
+    let mut field = 4usize;
+    while pos < after.len() && field < 24 {
+        while pos < after.len() && after[pos] == b' ' {
+            pos += 1;
+        }
+        let next_sp = after[pos..].iter().position(|&b| b == b' ')?;
+        pos += next_sp;
+        field += 1;
+    }
+    while pos < after.len() && after[pos] == b' ' {
+        pos += 1;
+    }
+    let mut rss_pages: u64 = 0;
+    let mut any = false;
+    while pos < after.len() {
+        let b = after[pos];
+        if b.is_ascii_digit() {
+            rss_pages = rss_pages
+                .saturating_mul(10)
+                .saturating_add((b - b'0') as u64);
+            any = true;
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+    if !any {
+        return None;
+    }
+    Some((rss_pages as f64 * page_size_mb(), state))
+}
+
 fn read_proc_status(pid: i32) -> Option<(f64, i32, char)> {
     let content = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     let mut rss_kb = 0.0f64;
@@ -77,9 +150,53 @@ fn read_proc_status(pid: i32) -> Option<(f64, i32, char)> {
     Some((rss_kb / 1024.0, ppid, state))
 }
 
+fn collect_tree_fast(root_pid: i32, out: &mut Vec<i32>) -> bool {
+    use std::io::Read;
+    let mut stack = vec![root_pid];
+    let mut seen = BTreeSet::new();
+    let mut buf = String::with_capacity(128);
+    let mut first = true;
+    while let Some(cur) = stack.pop() {
+        if !seen.insert(cur) {
+            continue;
+        }
+        let task_dir = format!("/proc/{cur}/task");
+        let Ok(entries) = fs::read_dir(&task_dir) else {
+            if first {
+                return false;
+            }
+            continue;
+        };
+        first = false;
+        out.push(cur);
+        for entry in entries.flatten() {
+            let children_path = entry.path().join("children");
+            buf.clear();
+            if let Ok(mut fh) = fs::File::open(&children_path) {
+                if fh.read_to_string(&mut buf).is_ok() {
+                    for tok in buf.split_whitespace() {
+                        if let Ok(cpid) = tok.parse::<i32>() {
+                            if cpid > 0 && !seen.contains(&cpid) {
+                                stack.push(cpid);
+                            }
+                        }
+                    }
+                }
+            } else if cur == root_pid && out.len() == 1 {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 pub fn get_process_tree_pids(root_pid: i32) -> Vec<i32> {
     if root_pid <= 0 {
         return Vec::new();
+    }
+    let mut fast_out = Vec::with_capacity(8);
+    if collect_tree_fast(root_pid, &mut fast_out) && !fast_out.is_empty() {
+        return fast_out;
     }
     let Ok(entries) = fs::read_dir("/proc") else {
         return vec![root_pid];
@@ -123,7 +240,12 @@ pub fn sample_process_ram_mb(root_pid: i32) -> (Option<f64>, &'static str) {
     let mut total = 0.0f64;
     let mut found = false;
     for pid in pids {
-        if let Some((mb, _, st)) = read_proc_status(pid) {
+        if let Some((mb, st)) = read_proc_stat_fast(pid) {
+            if st != 'Z' {
+                total += mb;
+                found = true;
+            }
+        } else if let Some((mb, _, st)) = read_proc_status(pid) {
             if st != 'Z' {
                 total += mb;
                 found = true;
@@ -176,6 +298,9 @@ pub fn sample_vram_mb() -> (Option<f64>, &'static str) {
 
 /// Vérifie qu'un PID donné existe dans `/proc` et n'est pas zombie (`State: Z`).
 pub fn pid_alive_non_zombie(pid: i32) -> bool {
+    if let Some((_, st)) = read_proc_stat_fast(pid) {
+        return st != 'Z';
+    }
     matches!(read_proc_status(pid), Some((_, _, st)) if st != 'Z')
 }
 
@@ -309,10 +434,12 @@ pub fn describe_env() -> JsonValue {
         .map(|n| n.get())
         .unwrap_or(1);
     m.insert("cpu_count".into(), JsonValue::Int(cpus as i64));
-    m.insert(
-        "asm_backend".into(),
-        JsonValue::Str("syscalls+sse2+rdtscp".into()),
-    );
+    let asm_tag = if crate::sys_asm::cpu_has_avx2_bmi2() {
+        "syscalls+avx2+bmi2+sha256-asm+poll+vdso+rdtscp"
+    } else {
+        "syscalls+sse2+sha256-asm+poll+vdso+rdtscp"
+    };
+    m.insert("asm_backend".into(), JsonValue::Str(asm_tag.into()));
     let has_nv = Command::new("nvidia-smi")
         .arg("-L")
         .stdout(Stdio::null())

@@ -4,7 +4,7 @@
 use crate::json::{self, JsonValue};
 use crate::sha256::random_hex_16;
 use crate::sys_asm::{
-    close_fd, create_pipe, kill_pgid, monotonic_ns, read_fd_bounded, set_inheritable,
+    close_fd, create_pipe, kill_pgid, monotonic_ns, poll_fd, read_fd_into_bounded, set_inheritable,
     set_nonblocking, set_pdeathsig, setrlimit, setsid, RLIMIT_AS, RLIMIT_CPU, RLIMIT_FSIZE,
     RLIMIT_NOFILE, SIGKILL,
 };
@@ -16,12 +16,45 @@ use std::fs;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::{Mutex, OnceLock};
-use std::thread;
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-static SANDBOX_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+const MAX_CONCURRENT_SANDBOXES: usize = 4;
+
+struct SandboxSem {
+    active: Mutex<usize>,
+    cv: Condvar,
+}
+
+static SANDBOX_SEM: OnceLock<SandboxSem> = OnceLock::new();
 static SANDBOX_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct SandboxPermit;
+
+impl SandboxPermit {
+    fn acquire() -> Self {
+        let sem = SANDBOX_SEM.get_or_init(|| SandboxSem {
+            active: Mutex::new(0),
+            cv: Condvar::new(),
+        });
+        let mut g = sem.active.lock().unwrap_or_else(|e| e.into_inner());
+        while *g >= MAX_CONCURRENT_SANDBOXES {
+            g = sem.cv.wait(g).unwrap_or_else(|e| e.into_inner());
+        }
+        *g += 1;
+        Self
+    }
+}
+
+impl Drop for SandboxPermit {
+    fn drop(&mut self) {
+        if let Some(sem) = SANDBOX_SEM.get() {
+            let mut g = sem.active.lock().unwrap_or_else(|e| e.into_inner());
+            *g = g.saturating_sub(1);
+            sem.cv.notify_one();
+        }
+    }
+}
 
 const HARNESS_SOURCE: &str = r#"
 import builtins
@@ -282,7 +315,7 @@ pub fn run_code_in_sandbox(
     }
 
     // Garde sérialisée légère pour éviter une explosion d'usage FD/RAM sous fort parallélisme de tests.
-    let _guard = SANDBOX_LOCK.get_or_init(|| Mutex::new(())).lock().ok();
+    let _permit = SandboxPermit::acquire();
     let tmpdir = match make_sandbox_dir() {
         Ok(p) => p,
         Err(e) => {
@@ -449,27 +482,34 @@ fn run_code_inner(
     close_fd(write_fd); // Parent ferme immédiatement l'écriture pour recevoir EOF si l'enfant meurt.
 
     let pgid = child.id() as i32;
+    let _ = set_nonblocking(read_fd);
+    let mut raw = Vec::with_capacity(4096);
     let deadline = Instant::now() + Duration::from_secs_f64(timeout_s.max(0.1));
     let mut timed_out = false;
-    let exit_code = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break st.code(),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    timed_out = true;
-                    kill_pgid(pgid, SIGKILL);
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(_) => break None,
+    loop {
+        if read_fd_into_bounded(read_fd, &mut raw, 131_072) {
+            break;
         }
-    };
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            break;
+        }
+        let rem_ms = (deadline.duration_since(now).as_millis() as i32).clamp(1, 50);
+        let pr = poll_fd(read_fd, rem_ms);
+        if pr > 0 && read_fd_into_bounded(read_fd, &mut raw, 131_072) {
+            break;
+        }
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = read_fd_into_bounded(read_fd, &mut raw, 131_072);
+            break;
+        }
+    }
+    close_fd(read_fd);
     kill_pgid(pgid, SIGKILL);
+    let exit_code = child.wait().ok().and_then(|st| st.code());
 
     if timed_out {
-        close_fd(read_fd);
         let elapsed_ms = monotonic_ns().saturating_sub(start_ns) as f64 / 1_000_000.0;
         return SandboxResult {
             passed: false,
@@ -481,10 +521,6 @@ fn run_code_inner(
             execution_ms: elapsed_ms,
         };
     }
-
-    let _ = set_nonblocking(read_fd);
-    let raw = read_fd_bounded(read_fd, 131_072);
-    close_fd(read_fd);
     let elapsed_ms = monotonic_ns().saturating_sub(start_ns) as f64 / 1_000_000.0;
 
     if raw.is_empty() {

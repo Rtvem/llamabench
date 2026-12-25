@@ -298,3 +298,68 @@ Protocole : chaque boucle alterne explicitement `[BUILDER]`, `[CRITIC]` et `[REF
   - E2E release (`examples/mock_benchmark.yaml`, fingerprint `5cf4bb5378e67a48e8302232ae99b2b150e57fa06f21e4ba2c7f62f0fad926fb` identique au TOML) : **196/196 items**, 4/4 modèles complets, 0 erreur, 0 processus `mock-server` orphelin, 0 dossier `/tmp/llamabench_sandbox_*`.
   - Scores : `q4_k_m_fast` 0.545 @ 222.2 tok/s (PPL 5.191, RAM 2.3 Mo) < `q6_k_balanced` 0.699 @ 133.3 tok/s (PPL 3.288, RAM 2.3 Mo) < `q6_k_lora_coder` 0.814 @ 105.3 tok/s (PPL 2.667, Code=1.000, RAM 2.2 Mo) < `q8_0_accurate` 0.881 @ 83.3 tok/s (PPL 2.265, Maths=1.000, JSON=1.000, RAM 2.3 Mo).
   - `reports/final_report.html` : 118 661 octets, 4 SVG purs sans `NaN`/`Infinity`, zéro CDN, zéro `innerHTML`.
+
+---
+
+## v0.3.0 — Optimisation extrême (AVX2/BMI2, SHA-256 ASM, HTTP Keep-Alive, SQLite stmt cache & zéro allocation)
+
+- **Couche 1 — Assembleur x86_64 & horloge vDSO** (`asm/syscalls_x86_64.S`, `asm/kernels_x86_64.S`, `asm/sha256_x86_64.S`, `src/sys_asm.rs`, `src/sha256.rs`) :
+  - `lb_cpu_has_avx2_bmi2` (CPUID leaf 1 `OSXSAVE+AVX`, `xgetbv` XMM+YMM, leaf 7 `BMI1+AVX2+BMI2`, résultat mis en cache dans `.bss lb_cpu_caps`) et `lb_sys_poll_fd` (syscall Linux #7, `POLLIN | POLLHUP = 0x0011`).
+  - `lb_simd_find_byte`, `lb_simd_has_nul` (`vpminub`), `lb_simd_sum_neg_logprobs` (8× `f64`/itér. double accumulateur) promus AVX2 64B/32B + BMI1 `tzcnt` + `vzeroupper` avec fallback SSE2 ; `lb_fnv1a64` déroulé 4×.
+  - Nouveaux kernels `lb_simd_find_json_special` (`"`, `\`, `< 0x20` via `vpsubusb 0x1f`) et `lb_simd_find_html_special` (`<`, `>`, `&`, `"`, `'`) avec constantes `.rodata` 32 o pré-diffusées et sorties courtes `< 16 o`.
+  - Nouveau fichier `asm/sha256_x86_64.S` (`lb_sha256_compress`) : 64 rondes déroulées, chemin AVX (`vpshufb` + message schedule vectorisé 4 mots) et rondes BMI2 `rorx` à chargement unique `WK[i]` + fallback x86_64 standard (`ror`). `src/sha256.rs` compresse sans allocation tas sur blocs complets + padding pile `[u8; 128]`.
+  - `monotonic_ns()` basculé vers vDSO libc `clock_gettime(CLOCK_MONOTONIC)` (fallback `monotonic_ns_raw_syscall()` conservé). Total : **19 symboles `lb_*`** vérifiés dans `target/debug/llamabench` (18 `T` + 1 `B`).
+- **Couche 2 — Pipelines JSON, SVG & HTML zéro allocation** (`src/json.rs`, `src/report_charts.rs`, `src/report.rs`) :
+  - `write_i64_stack` avec table `DIGIT_PAIRS` (200 o), `write_json_str` via `simd_find_json_special` (+ scan inline `< 16 o`), `parse_string` avec scan inline `<= 16 o` et `from_utf8_unchecked` sur tranches bornées ASCII de `&str` déjà validé, `parse_hex4` par nibbles, accumulateur `i64` rapide (`<= 18` chiffres), fast-path `to_html_safe_json`.
+  - `escape_xml_into` vectorisé (`simd_find_html_special`), génération SVG directe `fmt::Write`, `truncate_display` `Cow<'_, str>`, diff côte à côte itératif sans `Vec<&str>`, `write_pct`/`write_f` directs.
+- **Couche 3 — HTTP/1.1 Keep-Alive, SSE zéro copie & `mock-server` réactif** (`src/http_client.rs`, `src/runner.rs`, `src/mock_server.rs`) :
+  - `HttpConnPool` (socket persistante Keep-Alive, reconnexion transparente unique sur fermeture serveur, cache `SocketAddr`, `TCP_NODELAY`, cache `setsockopt` timeouts), `find_double_crlf`, parseur SSE par curseur (`copy_within`).
+  - Boucle `accept` de `mock_server` remplacée (`sleep(15ms)` -> `poll_fd(listen_fd, 50)`) + boucle HTTP/1.1 Keep-Alive (`Connection: close` conservé sur SSE, JSON malformé et erreurs `>= 400`).
+- **Couche 4 — SQLite FFI cache de statements, `SQLITE_STATIC` & mmap** (`src/storage.rs`, `src/tasks/scoring.rs`) :
+  - Cache de statements préparés dans `RawDb` (`BEGIN IMMEDIATE`, `COMMIT`, `ROLLBACK`, `UPSERT_ITEM_SQL`, `COUNT_ITEMS_SQL`) finalisés avant `sqlite3_close` dans `Drop`.
+  - `bind_params_static` (`SQLITE_STATIC`) avec `sqlite3_reset` + `sqlite3_clear_bindings` garantis en sortie de closure (succès ou erreur), suppression de `bind_params` inutilisé.
+  - Pragmas `cache_size = -64000`, `temp_store = MEMORY`, `mmap_size = 268435456`, fast-path `"{}"`/`"[]"`, analytiques sur références empruntées (`summarize_task_row_refs`).
+- **Couche 5 — Monitoring `/proc` O(arbre), sandbox `poll_fd` & évaluateurs** (`src/metrics.rs`, `src/tasks/code_gen.rs`, `src/tasks/format_compliance.rs`, `src/tasks/math_reasoning.rs`) :
+  - `collect_tree_fast` via `/proc/<pid>/task/*/children` + `read_proc_stat_fast` (lecture unique pile `[u8; 512]`, champ 24 RSS, `sysconf(_SC_PAGESIZE)`), fallback scan `/proc`.
+  - `code_gen` : sémaphore 4 slots + attente non bloquante via `read_fd_into_bounded` et `poll_fd` ASM (remplace `sleep(10ms)`). Note : le code candidat Python reste exécuté via `python3 -I` dans ce sandbox durci.
+  - `format_compliance` : `uniqueItems` zéro alloc `json_equal` (`<= 16`) et `HashSet<String>` + `canonical_key_into` réutilisable (`> 16`).
+  - `math_reasoning` : PGCD binaire de Stein (`trailing_zeros()`), fast-path ASCII et gardes `contains`/`is_ascii` dans `clean_latex_expr`.
+- **Profil compilateur / linker** (`Cargo.toml`, `.cargo/config.toml`) : `version = "0.3.0"`, `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `rustflags = ["-C", "target-cpu=native"]` (`[dependencies]` toujours vide).
+- **Tableau exact AVANT (v0.2.0) vs APRÈS (v0.3.0)** (`cargo test --release --test perf_bench -- --ignored --nocapture` + E2E release) :
+
+| Métrique | v0.2.0 (AVANT) | v0.3.0 (APRÈS) | Speedup / Δ |
+|---|---:|---:|---:|
+| `simd_find_byte_64k` | 12,60 Go/s (104,04 ms) | 47,26 Go/s (27,74 ms) | **3,75×** |
+| `simd_has_nul_64k` | 12,72 Go/s (103,04 ms) | 53,59 Go/s (24,46 ms) | **4,21×** |
+| `simd_sum_neg_logprobs` | 10,23 Go/s (64,08 ms) | 35,93 Go/s (18,24 ms) | **3,51×** |
+| `fnv1a64_4k` | 0,58 Go/s (352,45 ms) | 0,64 Go/s (318,15 ms) | **1,10×** |
+| `sha256_64k` | 151,43 Mo/s (1 731,08 ms) | 245,89 Mo/s (1 066,10 ms) | **1,62×** |
+| `json_parse_strict` | 95,86 Mo/s (123,79 ms) | 143,37 Mo/s (82,77 ms) | **1,50×** |
+| `json_to_string` | 149,98 Mo/s (157,86 ms) | 347,79 Mo/s (68,08 ms) | **2,32×** |
+| `escape_xml_4k` | 216,95 Mo/s (371,70 ms) | 3 700,92 Mo/s (21,79 ms) | **17,06×** |
+| `sqlite_200_upserts` | 30,41 ms (`setup_all=123,36`) | 10,50 ms (`setup_all=80,23`) | **2,90×** |
+| `sqlite_build_analytics` | 25,88 ms | 10,62 ms | **2,44×** |
+| `report_html_8x50` | 6,52 ms/rapport | 1,61 ms/rapport | **4,05×** |
+| `sample_process_ram_mb` | 2 234,31 µs/sample | 35,30 µs/sample | **63,29×** |
+| `code_gen_sandbox_run` | 153,12 ms/run | 115,08 ms/run | **1,33×** |
+| `format_compliance_eval` | 4,51 µs/eval | 2,49 µs/eval | **1,81×** |
+| `math_reasoning_check` | 7,31 µs/eval | 4,29 µs/eval | **1,70×** |
+| `http_40_health` | 608,64 ms (15 216,0 µs/req) | 14,21 ms (355,3 µs/req) | **42,83×** |
+| `http_pool_40_health` (Keep-Alive) | — (608,64 ms sans pool) | 3,97 ms (99,2 µs/req) | **153,31×** |
+| `http_20_nonstream_chat` | 306,79 ms (15 339,3 µs/req) | 17,03 ms (851,3 µs/req) | **18,01×** |
+| `http_pool_20_nonstream` (Keep-Alive) | — (306,79 ms sans pool) | 13,40 ms (670,2 µs/req) | **22,89×** |
+| `http_20_sse_chat` | 306,18 ms (15 308,8 µs/req) | 18,53 ms (926,4 µs/req) | **16,52×** |
+| `monotonic_ns` | 1 087,89 ns/call | 27,81 ns/call | **39,12×** |
+| `release_binary_bytes` | 1 786 184 o | 1 576 496 o | **−11,74%** |
+| `total_tsc_cycles` | 15 218 225 007 | 6 842 327 892 | **2,22×** |
+| `e2e_mock_benchmark_ms` | 61 469,73 ms | 58 335,30 ms | **−3 134,43 ms (−5,10%)** |
+
+  *(Note : `e2e_mock_benchmark_ms` inclut ~55 s de `thread::sleep` intentionnels dans `mock-server` pour simuler TTFT et latence token ; le surcoût pur d'orchestration passe de ~6,5 s à ~3,1 s.)*
+
+- **Validation finale v0.3.0** :
+  - `cargo build && cargo build --release` : exit `0`, binaire `target/release/llamabench` **1 576 496 octets** (`ldd` : `libsqlite3.so.0`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`).
+  - `cargo test --test integration_chaos` : **34/34 PASS** (18,01 s) incluant les 8 nouveaux tests v0.3.0 (CPUID, SIMD JSON/HTML exhaustifs `0..=130` + `1025`, SHA-256 ASM `0..=200` + 1 Mio vs référence scalaire, `poll_fd` timeout/lecture/`POLLHUP`, `HttpConnPool` réutilisation 1 socket + reconnexion transparente, `sample_process_ram_mb` vs `/proc/<child>/status` `VmRSS`, `uniqueItems` 20 éléments).
+  - `cargo clippy --all-targets -- -D warnings` : **0 warning, 0 erreur**.
+  - `cargo fmt --check` : exit `0`.
+  - E2E release clean-room (`examples/mock_benchmark.yaml`, fingerprint `5cf4bb5378e67a48e8302232ae99b2b150e57fa06f21e4ba2c7f62f0fad926fb`) : **196/196 items**, `status: completed`, 0 processus orphelin, 0 dossier `/tmp/llamabench_sandbox_*`, `reports/final_report.html` **119 253 octets** (4 SVG purs, `ext_tags=[]`, zéro `NaN`/`Infinity`/`innerHTML`).
+

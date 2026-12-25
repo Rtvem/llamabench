@@ -11,7 +11,11 @@ fn main() {
         );
     }
 
-    let asm_files = ["asm/syscalls_x86_64.S", "asm/kernels_x86_64.S"];
+    let asm_files = [
+        "asm/syscalls_x86_64.S",
+        "asm/kernels_x86_64.S",
+        "asm/sha256_x86_64.S",
+    ];
     let mut obj_paths: Vec<PathBuf> = Vec::with_capacity(asm_files.len());
 
     for src in &asm_files {

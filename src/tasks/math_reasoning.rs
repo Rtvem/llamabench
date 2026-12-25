@@ -16,19 +16,28 @@ struct Frac {
     den: i128,
 }
 
-fn gcd_i128(mut a: i128, mut b: i128) -> i128 {
-    a = a.abs();
-    b = b.abs();
-    while b != 0 {
-        let t = a % b;
-        a = b;
-        b = t;
+fn gcd_i128(a: i128, b: i128) -> i128 {
+    let mut u = a.unsigned_abs();
+    let mut v = b.unsigned_abs();
+    if u == 0 {
+        return if v == 0 { 1 } else { v as i128 };
     }
-    if a == 0 {
-        1
-    } else {
-        a
+    if v == 0 {
+        return u as i128;
     }
+    let shift = (u | v).trailing_zeros();
+    u >>= u.trailing_zeros();
+    loop {
+        v >>= v.trailing_zeros();
+        if u > v {
+            std::mem::swap(&mut u, &mut v);
+        }
+        v -= u;
+        if v == 0 {
+            break;
+        }
+    }
+    (u << shift) as i128
 }
 
 impl Frac {
@@ -439,34 +448,67 @@ fn replace_frac(s: &str) -> String {
 }
 
 fn clean_latex_expr(raw: &str) -> String {
-    let mut s = raw
-        .trim()
-        .replace("\\$", "")
-        .replace('$', "")
-        .replace("\\%", "%");
-    for cmd in ["\\text", "\\mathrm", "\\mathbf"] {
-        s = replace_latex_command_1arg(&s, cmd, |x| x.to_string());
+    let trimmed = raw.trim();
+    if trimmed.is_ascii()
+        && !trimmed.ends_with('.')
+        && !trimmed
+            .bytes()
+            .any(|b| matches!(b, b'\\' | b'$' | b'%' | b',' | b'^'))
+    {
+        return trimmed.to_string();
     }
-    s = s
-        .replace("\\left", "")
-        .replace("\\right", "")
-        .replace("\\{", "{")
-        .replace("\\}", "}")
-        .replace("\\cdot", "*")
-        .replace("\\times", "*")
-        .replace('\u{00d7}', "*")
-        .replace('\u{2212}', "-")
-        .replace("\\div", "/")
-        .replace('\u{00f7}', "/");
-    s = strip_thousands_commas(&s);
-    s = replace_frac(&s);
-    s = replace_latex_command_1arg(&s, "\\sqrt", |x| format!("sqrt({x})"));
-    s = s
-        .replace('^', "**")
-        .trim()
-        .trim_end_matches('.')
-        .to_string();
-    s
+    let mut s = trimmed.to_string();
+    if s.contains('$') {
+        s = s.replace("\\$", "").replace('$', "");
+    }
+    if s.contains("\\%") {
+        s = s.replace("\\%", "%");
+    }
+    if s.contains('\\') {
+        for cmd in ["\\text", "\\mathrm", "\\mathbf"] {
+            if s.contains(cmd) {
+                s = replace_latex_command_1arg(&s, cmd, |x| x.to_string());
+            }
+        }
+        for (pat, rep) in [
+            ("\\left", ""),
+            ("\\right", ""),
+            ("\\{", "{"),
+            ("\\}", "}"),
+            ("\\cdot", "*"),
+            ("\\times", "*"),
+            ("\\div", "/"),
+        ] {
+            if s.contains(pat) {
+                s = s.replace(pat, rep);
+            }
+        }
+    }
+    if !s.is_ascii() {
+        for (pat, rep) in [('\u{00d7}', "*"), ('\u{2212}', "-"), ('\u{00f7}', "/")] {
+            if s.contains(pat) {
+                s = s.replace(pat, rep);
+            }
+        }
+    }
+    if s.contains(',') {
+        s = strip_thousands_commas(&s);
+    }
+    if s.contains("\\frac") || s.contains("\\dfrac") {
+        s = replace_frac(&s);
+    }
+    if s.contains("\\sqrt") {
+        s = replace_latex_command_1arg(&s, "\\sqrt", |x| format!("sqrt({x})"));
+    }
+    if s.contains('^') {
+        s = s.replace('^', "**");
+    }
+    let clean = s.trim().trim_end_matches('.');
+    if clean.len() == s.len() {
+        s
+    } else {
+        clean.to_string()
+    }
 }
 
 fn strip_thousands_commas(s: &str) -> String {

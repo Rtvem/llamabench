@@ -52,7 +52,8 @@ impl TaskSummary {
     }
 }
 
-pub fn summarize_task_rows(task_name: &str, rows: &[JsonValue]) -> TaskSummary {
+/// Agrège des lignes empruntées `&JsonValue` (zéro clone).
+pub fn summarize_task_row_refs(task_name: &str, rows: &[&JsonValue]) -> TaskSummary {
     if rows.is_empty() {
         return TaskSummary {
             task_name: task_name.to_string(),
@@ -77,9 +78,11 @@ pub fn summarize_task_rows(task_name: &str, rows: &[JsonValue]) -> TaskSummary {
     let mut score_cnt = 0usize;
     let mut nll_sum = 0.0f64;
     let mut tok_sum = 0u64;
-    let mut ppl_vals = Vec::new();
+    let mut ppl_sum = 0.0f64;
+    let mut ppl_cnt = 0usize;
 
-    for r in rows {
+    let is_ppl = task_name == "perplexity";
+    for &r in rows {
         match r.get("status").and_then(JsonValue::as_str).unwrap_or("") {
             "completed" => completed += 1,
             "error" => errors += 1,
@@ -96,7 +99,7 @@ pub fn summarize_task_rows(task_name: &str, rows: &[JsonValue]) -> TaskSummary {
                 score_cnt += 1;
             }
         }
-        if task_name == "perplexity" {
+        if is_ppl {
             if let Some(diags) = r.get("diagnostics") {
                 if let (Some(nll), Some(tok)) = (
                     diags.get("nll_sum").and_then(JsonValue::as_f64),
@@ -109,7 +112,8 @@ pub fn summarize_task_rows(task_name: &str, rows: &[JsonValue]) -> TaskSummary {
                 }
                 if let Some(pv) = diags.get("perplexity").and_then(JsonValue::as_f64) {
                     if pv.is_finite() {
-                        ppl_vals.push(pv);
+                        ppl_sum += pv;
+                        ppl_cnt += 1;
                     }
                 }
             }
@@ -121,11 +125,11 @@ pub fn summarize_task_rows(task_name: &str, rows: &[JsonValue]) -> TaskSummary {
     } else {
         None
     };
-    let mean_perplexity = if task_name == "perplexity" {
+    let mean_perplexity = if is_ppl {
         if tok_sum > 0 {
             Some((nll_sum / tok_sum as f64).min(700.0).exp())
-        } else if !ppl_vals.is_empty() {
-            Some(ppl_vals.iter().sum::<f64>() / ppl_vals.len() as f64)
+        } else if ppl_cnt > 0 {
+            Some(ppl_sum / ppl_cnt as f64)
         } else {
             None
         }
@@ -145,6 +149,11 @@ pub fn summarize_task_rows(task_name: &str, rows: &[JsonValue]) -> TaskSummary {
         pass_rate: Some(passed as f64 / total as f64),
         mean_perplexity,
     }
+}
+
+pub fn summarize_task_rows(task_name: &str, rows: &[JsonValue]) -> TaskSummary {
+    let refs: Vec<&JsonValue> = rows.iter().collect();
+    summarize_task_row_refs(task_name, &refs)
 }
 
 pub fn compute_composite_score(summaries: &BTreeMap<String, TaskSummary>) -> Option<f64> {

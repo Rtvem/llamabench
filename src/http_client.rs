@@ -1,10 +1,12 @@
-//! Client HTTP/1.1 + SSE pur std avec horodatage syscall x86_64 (`CLOCK_MONOTONIC` + `RDTSCP`) et scan SSE2 `\n`.
+//! Client HTTP/1.1 + SSE pur std avec Keep-Alive (`HttpConnPool`), `TCP_NODELAY`,
+//! horodatage vDSO `CLOCK_MONOTONIC` + `RDTSCP`, et scan AVX2/SSE2 `\n`.
 
 use crate::json::{self, JsonValue};
 use crate::sys_asm::{monotonic_ns, rdtscp, simd_find_byte};
 use std::collections::BTreeMap;
+use std::fmt::Write as FmtWrite;
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 #[derive(Debug, Clone)]
@@ -52,7 +54,10 @@ pub struct SseStreamResult {
 }
 
 fn validate_crlf(s: &str, label: &str) -> Result<(), HttpError> {
-    if s.contains('\r') || s.contains('\n') || s.contains('\0') {
+    if simd_find_byte(s.as_bytes(), b'\r').is_some()
+        || simd_find_byte(s.as_bytes(), b'\n').is_some()
+        || simd_find_byte(s.as_bytes(), 0).is_some()
+    {
         return Err(HttpError::Malformed(format!(
             "CRLF/NUL interdit dans {label}"
         )));
@@ -60,29 +65,37 @@ fn validate_crlf(s: &str, label: &str) -> Result<(), HttpError> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn encode_request(
     method: &str,
     path: &str,
     host: &str,
     port: u16,
+    keep_alive: bool,
+    accept: &str,
     extra_headers: &[(String, String)],
     body: Option<&[u8]>,
 ) -> Result<Vec<u8>, HttpError> {
     validate_crlf(method, "méthode HTTP")?;
     validate_crlf(path, "chemin HTTP")?;
-    let mut head = format!(
-        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nAccept: */*\r\n"
+    let body_len = body.map_or(0, <[u8]>::len);
+    let mut head = String::with_capacity(160 + extra_headers.len() * 40 + body_len);
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
+    let _ = write!(
+        head,
+        "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: {conn_hdr}\r\nAccept: {accept}\r\n"
     );
     if let Some(b) = body {
-        head.push_str(&format!(
+        let _ = write!(
+            head,
             "Content-Type: application/json\r\nContent-Length: {}\r\n",
             b.len()
-        ));
+        );
     }
     for (k, v) in extra_headers {
         validate_crlf(k, "clé en-tête")?;
         validate_crlf(v, "valeur en-tête")?;
-        head.push_str(&format!("{k}: {v}\r\n"));
+        let _ = write!(head, "{k}: {v}\r\n");
     }
     head.push_str("\r\n");
     let mut out = head.into_bytes();
@@ -92,20 +105,33 @@ fn encode_request(
     Ok(out)
 }
 
-fn connect_stream(host: &str, port: u16, timeout_s: f64) -> Result<TcpStream, HttpError> {
-    let addr = format!("{host}:{port}")
+fn resolve_addr(host: &str, port: u16) -> Result<SocketAddr, HttpError> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, port));
+    }
+    (host, port)
         .to_socket_addrs()
         .map_err(|e| HttpError::Connection(format!("Résolution {host}:{port}: {e}")))?
         .next()
-        .ok_or_else(|| HttpError::Connection(format!("Aucune adresse pour {host}:{port}")))?;
+        .ok_or_else(|| HttpError::Connection(format!("Aucune adresse pour {host}:{port}")))
+}
+
+fn connect_addr(
+    addr: SocketAddr,
+    host: &str,
+    port: u16,
+    timeout_s: f64,
+) -> Result<TcpStream, HttpError> {
     let timeout = Duration::from_secs_f64(timeout_s.max(0.02));
-    TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+    let stream = TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
         if e.kind() == std::io::ErrorKind::TimedOut {
             HttpError::Timeout(format!("Connexion {host}:{port}"))
         } else {
             HttpError::Connection(format!("Connexion {host}:{port}: {e}"))
         }
-    })
+    })?;
+    let _ = stream.set_nodelay(true);
+    Ok(stream)
 }
 
 fn map_io_err(e: std::io::Error, ctx: &str) -> HttpError {
@@ -119,20 +145,29 @@ fn map_io_err(e: std::io::Error, ctx: &str) -> HttpError {
     }
 }
 
-fn set_timeouts(stream: &TcpStream, deadline_ns: u64, idle_s: f64) -> Result<(), HttpError> {
+fn set_timeouts_cached(
+    stream: &TcpStream,
+    deadline_ns: u64,
+    idle_s: f64,
+    last_ms: &mut u64,
+) -> Result<(), HttpError> {
     let now = monotonic_ns();
     if now >= deadline_ns {
         return Err(HttpError::Timeout("Timeout total dépassé".into()));
     }
-    let rem_s = (deadline_ns - now) as f64 / 1_000_000_000.0;
-    let eff = rem_s.min(idle_s).max(0.02);
-    let dur = Duration::from_secs_f64(eff);
-    stream
-        .set_read_timeout(Some(dur))
-        .map_err(|e| HttpError::Connection(e.to_string()))?;
-    stream
-        .set_write_timeout(Some(dur))
-        .map_err(|e| HttpError::Connection(e.to_string()))?;
+    let rem_ms = ((deadline_ns - now) / 1_000_000).max(20);
+    let idle_ms = ((idle_s * 1000.0) as u64).max(20);
+    let eff_ms = rem_ms.min(idle_ms);
+    if *last_ms == 0 || eff_ms.abs_diff(*last_ms) >= 10 {
+        let dur = Duration::from_millis(eff_ms);
+        stream
+            .set_read_timeout(Some(dur))
+            .map_err(|e| HttpError::Connection(e.to_string()))?;
+        stream
+            .set_write_timeout(Some(dur))
+            .map_err(|e| HttpError::Connection(e.to_string()))?;
+        *last_ms = eff_ms;
+    }
     Ok(())
 }
 
@@ -142,6 +177,7 @@ fn read_headers(
     stream: &mut TcpStream,
     deadline_ns: u64,
     idle_s: f64,
+    last_timeout_ms: &mut u64,
 ) -> Result<ParsedHeaders, HttpError> {
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 4096];
@@ -152,7 +188,7 @@ fn read_headers(
         if buf.len() > 65536 {
             return Err(HttpError::TooLarge("En-têtes HTTP > 64 Ko".into()));
         }
-        set_timeouts(stream, deadline_ns, idle_s)?;
+        set_timeouts_cached(stream, deadline_ns, idle_s, last_timeout_ms)?;
         let n = stream
             .read(&mut tmp)
             .map_err(|e| map_io_err(e, "Lecture en-têtes HTTP"))?;
@@ -193,7 +229,8 @@ fn read_headers(
     Ok((status, headers, leftover))
 }
 
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
+#[inline]
+pub fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     if buf.len() < 4 {
         return None;
     }
@@ -215,6 +252,7 @@ fn decode_chunked(
     deadline_ns: u64,
     idle_s: f64,
     max_bytes: usize,
+    last_timeout_ms: &mut u64,
 ) -> Result<Vec<u8>, HttpError> {
     let mut raw = leftover;
     let mut pos = 0usize;
@@ -226,7 +264,7 @@ fn decode_chunked(
             if let Some(rel) = simd_find_byte(&raw[pos..], b'\n') {
                 break pos + rel;
             }
-            set_timeouts(stream, deadline_ns, idle_s)?;
+            set_timeouts_cached(stream, deadline_ns, idle_s, last_timeout_ms)?;
             let n = stream
                 .read(&mut tmp)
                 .map_err(|e| map_io_err(e, "Lecture taille chunk"))?;
@@ -249,7 +287,7 @@ fn decode_chunked(
             )));
         }
         while raw.len() - pos < chunk_len + 2 {
-            set_timeouts(stream, deadline_ns, idle_s)?;
+            set_timeouts_cached(stream, deadline_ns, idle_s, last_timeout_ms)?;
             let n = stream
                 .read(&mut tmp)
                 .map_err(|e| map_io_err(e, "Lecture données chunk"))?;
@@ -259,14 +297,7 @@ fn decode_chunked(
             raw.extend_from_slice(&tmp[..n]);
         }
         out.extend_from_slice(&raw[pos..pos + chunk_len]);
-        if &raw[pos + chunk_len..pos + chunk_len + 2] != b"\r\n" {
-            return Err(HttpError::Malformed("CRLF manquant après chunk".into()));
-        }
         pos += chunk_len + 2;
-        if pos > 65536 {
-            raw.drain(..pos);
-            pos = 0;
-        }
     }
     Ok(out)
 }
@@ -278,63 +309,262 @@ fn read_body(
     deadline_ns: u64,
     idle_s: f64,
     max_bytes: usize,
-) -> Result<Vec<u8>, HttpError> {
+    last_timeout_ms: &mut u64,
+) -> Result<(Vec<u8>, bool), HttpError> {
     if headers
         .get("transfer-encoding")
         .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
     {
-        return decode_chunked(stream, leftover, deadline_ns, idle_s, max_bytes);
+        let body = decode_chunked(
+            stream,
+            leftover,
+            deadline_ns,
+            idle_s,
+            max_bytes,
+            last_timeout_ms,
+        )?;
+        return Ok((body, false));
     }
+
     if let Some(cl_s) = headers.get("content-length") {
         let cl: usize = cl_s
+            .trim()
             .parse()
             .map_err(|_| HttpError::Malformed(format!("Content-Length invalide: {cl_s:?}")))?;
         if cl > max_bytes {
             return Err(HttpError::TooLarge(format!(
-                "Content-Length {cl} > {max_bytes}"
+                "Content-Length ({cl}) > {max_bytes}"
             )));
         }
         let mut out = leftover;
-        if out.len() >= cl {
+        if out.len() > cl {
             out.truncate(cl);
-            return Ok(out);
+            return Ok((out, false));
         }
-        let mut tmp = [0u8; 16384];
+        out.reserve(cl.saturating_sub(out.len()));
+        let mut tmp = [0u8; 8192];
         while out.len() < cl {
-            set_timeouts(stream, deadline_ns, idle_s)?;
+            set_timeouts_cached(stream, deadline_ns, idle_s, last_timeout_ms)?;
             let want = (cl - out.len()).min(tmp.len());
             let n = stream
                 .read(&mut tmp[..want])
                 .map_err(|e| map_io_err(e, "Lecture corps HTTP"))?;
             if n == 0 {
                 return Err(HttpError::Malformed(format!(
-                    "Corps HTTP tronqué ({}/{cl} octets)",
+                    "Corps HTTP tronqué ({}/{cl})",
                     out.len()
                 )));
             }
             out.extend_from_slice(&tmp[..n]);
         }
-        return Ok(out);
+        return Ok((out, true));
     }
+
     let mut out = leftover;
     if out.len() > max_bytes {
-        return Err(HttpError::TooLarge("Réponse HTTP > max_bytes".into()));
+        return Err(HttpError::TooLarge(format!("Corps HTTP > {max_bytes}")));
     }
-    let mut tmp = [0u8; 16384];
+    let mut tmp = [0u8; 8192];
     loop {
-        set_timeouts(stream, deadline_ns, idle_s)?;
+        set_timeouts_cached(stream, deadline_ns, idle_s, last_timeout_ms)?;
         let n = stream
             .read(&mut tmp)
-            .map_err(|e| map_io_err(e, "Lecture flux HTTP"))?;
+            .map_err(|e| map_io_err(e, "Lecture corps HTTP"))?;
         if n == 0 {
             break;
         }
         if out.len().saturating_add(n) > max_bytes {
-            return Err(HttpError::TooLarge("Réponse HTTP > max_bytes".into()));
+            return Err(HttpError::TooLarge(format!("Corps HTTP > {max_bytes}")));
         }
         out.extend_from_slice(&tmp[..n]);
     }
-    Ok(out)
+    Ok((out, false))
+}
+
+type RawHttpResult = (u16, BTreeMap<String, String>, Vec<u8>, bool);
+
+#[allow(clippy::too_many_arguments)]
+fn do_request_on_stream(
+    stream: &mut TcpStream,
+    method: &str,
+    payload: &[u8],
+    deadline_ns: u64,
+    idle_timeout_s: f64,
+    max_response_bytes: usize,
+) -> Result<RawHttpResult, HttpError> {
+    let mut last_timeout_ms = 0u64;
+    set_timeouts_cached(stream, deadline_ns, idle_timeout_s, &mut last_timeout_ms)?;
+    stream
+        .write_all(payload)
+        .map_err(|e| map_io_err(e, "Écriture requête HTTP"))?;
+    stream
+        .flush()
+        .map_err(|e| map_io_err(e, "Flush requête HTTP"))?;
+
+    let (status, headers, leftover) =
+        read_headers(stream, deadline_ns, idle_timeout_s, &mut last_timeout_ms)?;
+    let (body, exact_cl) = if matches!(status, 204 | 304) || method.eq_ignore_ascii_case("HEAD") {
+        (Vec::new(), leftover.is_empty())
+    } else {
+        read_body(
+            stream,
+            &headers,
+            leftover,
+            deadline_ns,
+            idle_timeout_s,
+            max_response_bytes,
+            &mut last_timeout_ms,
+        )?
+    };
+    let conn_close = headers
+        .get("connection")
+        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
+    let reusable = exact_cl && status < 500 && !conn_close;
+    Ok((status, headers, body, reusable))
+}
+
+/// Pool HTTP/1.1 Keep-Alive mono-connexion cachant `SocketAddr` et le flux TCP persistant.
+pub struct HttpConnPool {
+    host: String,
+    port: u16,
+    cached_addr: Option<SocketAddr>,
+    idle: Option<TcpStream>,
+}
+
+impl HttpConnPool {
+    pub fn new(host: &str, port: u16) -> Self {
+        Self {
+            host: host.to_string(),
+            port,
+            cached_addr: resolve_addr(host, port).ok(),
+            idle: None,
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        self.idle = None;
+    }
+
+    fn get_addr(&mut self) -> Result<SocketAddr, HttpError> {
+        if let Some(a) = self.cached_addr {
+            return Ok(a);
+        }
+        let a = resolve_addr(&self.host, self.port)?;
+        self.cached_addr = Some(a);
+        Ok(a)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn request(
+        &mut self,
+        method: &str,
+        path: &str,
+        extra_headers: &[(String, String)],
+        json_body: Option<&JsonValue>,
+        timeout_s: f64,
+        idle_timeout_s: f64,
+        max_response_bytes: usize,
+    ) -> Result<HttpResponse, HttpError> {
+        let start_ns = monotonic_ns();
+        let (tsc_start, _) = rdtscp();
+        let deadline_ns = start_ns.saturating_add((timeout_s.max(0.05) * 1_000_000_000.0) as u64);
+        let body_bytes = json_body.map(|j| j.to_json_string().into_bytes());
+        let payload = encode_request(
+            method,
+            path,
+            &self.host,
+            self.port,
+            true,
+            "*/*",
+            extra_headers,
+            body_bytes.as_deref(),
+        )?;
+
+        let res = if let Some(mut stale_stream) = self.idle.take() {
+            match do_request_on_stream(
+                &mut stale_stream,
+                method,
+                &payload,
+                deadline_ns,
+                idle_timeout_s,
+                max_response_bytes,
+            ) {
+                Ok((status, headers, body, reusable)) => {
+                    if reusable {
+                        self.idle = Some(stale_stream);
+                    }
+                    Ok((status, headers, body))
+                }
+                Err(HttpError::Connection(_)) => {
+                    // Connexion idle fermée par le serveur : reconnexion transparente unique.
+                    let addr = self.get_addr()?;
+                    let mut fresh = connect_addr(addr, &self.host, self.port, timeout_s)?;
+                    let (status, headers, body, reusable) = do_request_on_stream(
+                        &mut fresh,
+                        method,
+                        &payload,
+                        deadline_ns,
+                        idle_timeout_s,
+                        max_response_bytes,
+                    )?;
+                    if reusable {
+                        self.idle = Some(fresh);
+                    }
+                    Ok((status, headers, body))
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let addr = self.get_addr()?;
+            let mut fresh = connect_addr(addr, &self.host, self.port, timeout_s)?;
+            let (status, headers, body, reusable) = do_request_on_stream(
+                &mut fresh,
+                method,
+                &payload,
+                deadline_ns,
+                idle_timeout_s,
+                max_response_bytes,
+            )?;
+            if reusable {
+                self.idle = Some(fresh);
+            }
+            Ok((status, headers, body))
+        };
+
+        let (status, headers, body) = res?;
+        let elapsed_ms = monotonic_ns().saturating_sub(start_ns) as f64 / 1_000_000.0;
+        let (tsc_end, _) = rdtscp();
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+            elapsed_ms,
+            rdtscp_cycles: tsc_end.wrapping_sub(tsc_start),
+        })
+    }
+
+    pub fn post_sse(
+        &mut self,
+        path: &str,
+        json_body: &JsonValue,
+        extra_headers: &[(String, String)],
+        timeout_s: f64,
+        idle_timeout_s: f64,
+        max_response_bytes: usize,
+    ) -> Result<SseStreamResult, HttpError> {
+        let addr = self.get_addr()?;
+        post_sse_inner(
+            addr,
+            &self.host,
+            self.port,
+            path,
+            json_body,
+            extra_headers,
+            timeout_s,
+            idle_timeout_s,
+            max_response_bytes,
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -358,32 +588,22 @@ pub fn http_request(
         path,
         host,
         port,
+        false,
+        "*/*",
         extra_headers,
         body_bytes.as_deref(),
     )?;
 
-    let mut stream = connect_stream(host, port, timeout_s)?;
-    set_timeouts(&stream, deadline_ns, idle_timeout_s)?;
-    stream
-        .write_all(&payload)
-        .map_err(|e| map_io_err(e, "Écriture requête HTTP"))?;
-    stream
-        .flush()
-        .map_err(|e| map_io_err(e, "Flush requête HTTP"))?;
-
-    let (status, headers, leftover) = read_headers(&mut stream, deadline_ns, idle_timeout_s)?;
-    let body = if matches!(status, 204 | 304) || method.eq_ignore_ascii_case("HEAD") {
-        Vec::new()
-    } else {
-        read_body(
-            &mut stream,
-            &headers,
-            leftover,
-            deadline_ns,
-            idle_timeout_s,
-            max_response_bytes,
-        )?
-    };
+    let addr = resolve_addr(host, port)?;
+    let mut stream = connect_addr(addr, host, port, timeout_s)?;
+    let (status, headers, body, _) = do_request_on_stream(
+        &mut stream,
+        method,
+        &payload,
+        deadline_ns,
+        idle_timeout_s,
+        max_response_bytes,
+    )?;
     let elapsed_ms = monotonic_ns().saturating_sub(start_ns) as f64 / 1_000_000.0;
     let (tsc_end, _) = rdtscp();
     Ok(HttpResponse {
@@ -406,16 +626,50 @@ pub fn http_post_sse(
     idle_timeout_s: f64,
     max_response_bytes: usize,
 ) -> Result<SseStreamResult, HttpError> {
+    let addr = resolve_addr(host, port)?;
+    post_sse_inner(
+        addr,
+        host,
+        port,
+        path,
+        json_body,
+        extra_headers,
+        timeout_s,
+        idle_timeout_s,
+        max_response_bytes,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_sse_inner(
+    addr: SocketAddr,
+    host: &str,
+    port: u16,
+    path: &str,
+    json_body: &JsonValue,
+    extra_headers: &[(String, String)],
+    timeout_s: f64,
+    idle_timeout_s: f64,
+    max_response_bytes: usize,
+) -> Result<SseStreamResult, HttpError> {
     let start_ns = monotonic_ns();
     let (tsc_start, _) = rdtscp();
     let deadline_ns = start_ns.saturating_add((timeout_s.max(0.05) * 1_000_000_000.0) as u64);
     let body_bytes = json_body.to_json_string().into_bytes();
-    let mut hdrs = vec![("Accept".to_string(), "text/event-stream".to_string())];
-    hdrs.extend(extra_headers.iter().cloned());
-    let payload = encode_request("POST", path, host, port, &hdrs, Some(&body_bytes))?;
+    let payload = encode_request(
+        "POST",
+        path,
+        host,
+        port,
+        false,
+        "text/event-stream",
+        extra_headers,
+        Some(&body_bytes),
+    )?;
 
-    let mut stream = connect_stream(host, port, timeout_s)?;
-    set_timeouts(&stream, deadline_ns, idle_timeout_s)?;
+    let mut stream = connect_addr(addr, host, port, timeout_s)?;
+    let mut last_timeout_ms = 0u64;
+    set_timeouts_cached(&stream, deadline_ns, idle_timeout_s, &mut last_timeout_ms)?;
     stream
         .write_all(&payload)
         .map_err(|e| map_io_err(e, "Écriture requête SSE"))?;
@@ -423,20 +677,26 @@ pub fn http_post_sse(
         .flush()
         .map_err(|e| map_io_err(e, "Flush requête SSE"))?;
 
-    let (status, headers, leftover) = read_headers(&mut stream, deadline_ns, idle_timeout_s)?;
+    let (status, headers, leftover) = read_headers(
+        &mut stream,
+        deadline_ns,
+        idle_timeout_s,
+        &mut last_timeout_ms,
+    )?;
     let ct = headers
         .get("content-type")
         .map(|s| s.to_ascii_lowercase())
         .unwrap_or_default();
 
     if status >= 400 || (!ct.contains("text/event-stream") && ct.contains("application/json")) {
-        let body = read_body(
+        let (body, _) = read_body(
             &mut stream,
             &headers,
             leftover,
             deadline_ns,
             idle_timeout_s,
             max_response_bytes,
+            &mut last_timeout_ms,
         )?;
         let total_ms = monotonic_ns().saturating_sub(start_ns) as f64 / 1_000_000.0;
         let (tsc_end, _) = rdtscp();
@@ -472,34 +732,31 @@ pub fn http_post_sse(
         });
     }
 
-    let mut events = Vec::new();
-    let mut itl_ms = Vec::new();
+    let mut events = Vec::with_capacity(32);
+    let mut itl_ms = Vec::with_capacity(32);
     let mut ttft_ms: Option<f64> = None;
     let mut last_tok_ns: Option<u64> = None;
     let mut done_received = false;
     let mut raw_buf = leftover;
+    let mut pos = 0usize;
     let mut total_bytes = raw_buf.len();
-    let mut data_lines: Vec<String> = Vec::new();
+    let mut data_buf = String::with_capacity(256);
+    let mut has_data = false;
     let mut tmp = [0u8; 8192];
     let mut stop_now = false;
 
-    let flush_event = |data_lines: &mut Vec<String>,
-                       events: &mut Vec<JsonValue>,
-                       done_received: &mut bool,
-                       ttft_ms: &mut Option<f64>,
-                       last_tok_ns: &mut Option<u64>,
-                       itl_ms: &mut Vec<f64>|
+    let flush_str = |raw_str: &str,
+                     events: &mut Vec<JsonValue>,
+                     done_received: &mut bool,
+                     ttft_ms: &mut Option<f64>,
+                     last_tok_ns: &mut Option<u64>,
+                     itl_ms: &mut Vec<f64>|
      -> Result<bool, HttpError> {
-        if data_lines.is_empty() {
-            return Ok(false);
-        }
-        let joined = data_lines.join("\n");
-        data_lines.clear();
-        if joined.trim() == "[DONE]" {
+        if raw_str.trim() == "[DONE]" {
             *done_received = true;
             return Ok(true);
         }
-        let obj = json::parse_strict(&joined)
+        let obj = json::parse_strict(raw_str)
             .map_err(|e| HttpError::Malformed(format!("JSON SSE malformé: {e}")))?;
         let now_ns = monotonic_ns();
         let has_token = obj
@@ -527,38 +784,58 @@ pub fn http_post_sse(
     };
 
     while !stop_now {
-        while let Some(nl_pos) = simd_find_byte(&raw_buf, b'\n') {
-            let mut line_bytes = raw_buf.drain(..=nl_pos).collect::<Vec<u8>>();
-            if line_bytes.last() == Some(&b'\n') {
-                line_bytes.pop();
-            }
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
-            let line = String::from_utf8_lossy(&line_bytes);
-            if line.is_empty() {
-                if flush_event(
-                    &mut data_lines,
-                    &mut events,
-                    &mut done_received,
-                    &mut ttft_ms,
-                    &mut last_tok_ns,
-                    &mut itl_ms,
-                )? {
-                    stop_now = true;
-                    break;
+        while let Some(nl_rel) = simd_find_byte(&raw_buf[pos..], b'\n') {
+            let line_end = pos + nl_rel;
+            let trimmed_end = if line_end > pos && raw_buf[line_end - 1] == b'\r' {
+                line_end - 1
+            } else {
+                line_end
+            };
+            let line_bytes = &raw_buf[pos..trimmed_end];
+            pos = line_end + 1;
+
+            if line_bytes.is_empty() {
+                if has_data {
+                    has_data = false;
+                    let done = flush_str(
+                        &data_buf,
+                        &mut events,
+                        &mut done_received,
+                        &mut ttft_ms,
+                        &mut last_tok_ns,
+                        &mut itl_ms,
+                    )?;
+                    data_buf.clear();
+                    if done {
+                        stop_now = true;
+                        break;
+                    }
                 }
-            } else if line.starts_with(':') {
+            } else if line_bytes[0] == b':' {
                 continue;
-            } else if let Some(rest) = line.strip_prefix("data:") {
-                let val = rest.strip_prefix(' ').unwrap_or(rest);
-                data_lines.push(val.to_string());
+            } else if let Some(after_data) = line_bytes.strip_prefix(b"data:") {
+                let val_bytes = after_data.strip_prefix(b" ").unwrap_or(after_data);
+                let val = std::str::from_utf8(val_bytes)
+                    .map_err(|e| HttpError::Malformed(format!("UTF-8 SSE invalide: {e}")))?;
+                if has_data {
+                    data_buf.push('\n');
+                }
+                data_buf.push_str(val);
+                has_data = true;
             }
         }
         if stop_now {
             break;
         }
-        set_timeouts(&stream, deadline_ns, idle_timeout_s)?;
+        if pos > 0 && (pos >= 4096 || pos == raw_buf.len()) {
+            let rem = raw_buf.len() - pos;
+            if rem > 0 {
+                raw_buf.copy_within(pos.., 0);
+            }
+            raw_buf.truncate(rem);
+            pos = 0;
+        }
+        set_timeouts_cached(&stream, deadline_ns, idle_timeout_s, &mut last_timeout_ms)?;
         let n = stream
             .read(&mut tmp)
             .map_err(|e| map_io_err(e, "Lecture flux SSE"))?;
@@ -572,19 +849,26 @@ pub fn http_post_sse(
         raw_buf.extend_from_slice(&tmp[..n]);
     }
 
-    if !raw_buf.is_empty() {
-        let mut rem = std::mem::take(&mut raw_buf);
-        if rem.last() == Some(&b'\r') {
-            rem.pop();
+    if pos < raw_buf.len() {
+        let mut end = raw_buf.len();
+        if end > pos && raw_buf[end - 1] == b'\r' {
+            end -= 1;
         }
-        let line = String::from_utf8_lossy(&rem);
-        if let Some(rest) = line.strip_prefix("data:") {
-            data_lines.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
+        let rem = &raw_buf[pos..end];
+        if let Some(after_data) = rem.strip_prefix(b"data:") {
+            let val_bytes = after_data.strip_prefix(b" ").unwrap_or(after_data);
+            let val = std::str::from_utf8(val_bytes)
+                .map_err(|e| HttpError::Malformed(format!("UTF-8 SSE invalide: {e}")))?;
+            if has_data {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(val);
+            has_data = true;
         }
     }
-    if !data_lines.is_empty() {
-        let _ = flush_event(
-            &mut data_lines,
+    if has_data {
+        let _ = flush_str(
+            &data_buf,
             &mut events,
             &mut done_received,
             &mut ttft_ms,
