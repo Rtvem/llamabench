@@ -273,3 +273,28 @@ Protocole : chaque boucle alterne explicitement `[BUILDER]`, `[CRITIC]` et `[REF
 - **[BUILDER]** Audit final du journal (`docs/iterations_log.md` : 50 boucles distinctes) et publication du rapport autonome `llamabench_report.html`.
 - **[CRITIC]** **Faux positif détecté lors du gate final sur `test_chaos_gauntlet.py`** : `list_live_child_pids_matching("llamabench.mock_server")` matchait la commande shell parent contenant le texte de vérification. Corrigé par ajout de `list_live_mock_server_pids()` dans `llamabench/metrics.py` inspectant strictement `argv` (`python* -m llamabench.mock_server`).
 - **[REFEREE]** Gate final intégral (146/146 tests PASS, 0 failed, 0 skipped, `mypy --strict` 0 erreur, `ruff check` 0 erreur, 0 processus `mock_server` résiduel, 0 dossier sandbox `/tmp`).
+
+---
+
+## v0.2.0 — Réécriture complète en Rust pur (zéro crate Cargo) + assembleur x86_64
+
+- **[BUILDER]** Suppression de la base Python (`llamabench/`, `pyproject.toml`, `tests/*.py`), migration des 4 jeux de données vers `data/*.jsonl` (embarqués via `include_str!`), et réécriture intégrale en Rust `edition = 2021` (`[dependencies]` vide dans `Cargo.toml`) + archive statique `libllamabench_asm.a` assemblée par `build.rs` (`as --64`, `ar rcs`) :
+  - `asm/syscalls_x86_64.S` : `lb_sys_getpid`, `lb_sys_setsid`, `lb_sys_kill`, `lb_sys_prctl_pdeathsig`, `lb_sys_setrlimit`, `lb_sys_clock_monotonic_ns`, `lb_rdtscp`, `lb_lfence`, `lb_exit_group`.
+  - `asm/kernels_x86_64.S` (SSE2 pur) : `lb_simd_find_byte`, `lb_simd_has_nul`, `lb_simd_sum_neg_logprobs`, `lb_fnv1a64`.
+  - Modules Rust : `sys_asm`, `sha256`, `json`, `yaml`, `toml_lite`, `types`, `config`, `http_client`, `metrics`, `mock_server`, `runner`, `tasks/{mod,math_reasoning,code_gen,perplexity,format_compliance,scoring}`, `storage` (FFI directe `libsqlite3`), `orchestrator`, `report_charts`, `report`, `cli`.
+  - Transparence Suite B (`code_gen`) : le code Python candidat reste exécuté via `python3 -I` dans un sous-processus isolé durci par nos syscalls ASM (`setsid`, `PR_SET_PDEATHSIG(SIGKILL)`, `setrlimit`, `kill(-pgid, SIGKILL)`) + pipe FD dédié à nonce 128-bit + `sys.addaudithook`.
+- **[CRITIC]** Création de `tests/integration_chaos.rs` (26 tests couvrant les 13 symboles ASM, vecteurs NIST SHA-256, JSON strict, YAML 1.2 Norvège, TOML 1.0, parité SHA-256 YAML/TOML, HTTP/SSE chunked/CRLF/UTF-8 scindé/idle/tronqué, anti-zombie `--spawn-helper-child` & spam stderr 320 Ko, Suite A anti-faux-positifs & DoS, Suite B 10 attaques bloquées, Suite C PPL pondérée & `--bad-logprobs`, Suite D JSON Schema strict, SQLite FFI 8 threads & 4 processus CLI concurrents, chaos 5 modèles + auto-restart, vrai `SIGTERM` -> code `130` + `--resume`, reproductibilité double run, XSS + stress HTML 8x50 < 1s).
+  - **4 bugs réels détectés et corrigés** :
+    1. `src/runner.rs` (`resolve_llamabench_exe`) : prise en charge du chemin de tests Cargo 1.100 `target/<profile>/build/<pkg>/<hash>/out/`.
+    2. `src/json.rs` (`parse_array` / `parse_object`) : contrôle `depth > MAX_JSON_DEPTH` dès l'entrée pour bloquer les tableaux/objets vides imbriqués à profondeur 65+.
+    3. `src/tasks/code_gen.rs` : résolution préalable de `sys.executable` (cached `OnceLock`) avant `env("PATH", "")` pour éviter l'exit `127` du shim shell `/opt/pyenv/shims/python3`.
+    4. `src/runner.rs` (`completion_logprobs`) : rejet `ErrorCategory::BadLogprobs` quand `tokens.len() != lps.len()` (logprobs tronqués).
+    5. `src/report.rs` (`verify_report_html`) : saut des corps `<script>`/`<style>` lors du scan des attributs HTML `on*`.
+- **[REFEREE]** Certification finale v0.2.0 :
+  - `cargo build --release` : binaire `target/release/llamabench` de **1,8 Mo**, 13 symboles ASM vérifiés via `nm -g --defined-only`, zéro crate externe (`ldd` : `libsqlite3.so.0`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`).
+  - `cargo test` : **26/26 PASS** (0 échec, 0 ignoré).
+  - `cargo clippy --all-targets -- -D warnings` : **0 warning, 0 erreur**.
+  - `cargo fmt` appliqué et revalidé.
+  - E2E release (`examples/mock_benchmark.yaml`, fingerprint `5cf4bb5378e67a48e8302232ae99b2b150e57fa06f21e4ba2c7f62f0fad926fb` identique au TOML) : **196/196 items**, 4/4 modèles complets, 0 erreur, 0 processus `mock-server` orphelin, 0 dossier `/tmp/llamabench_sandbox_*`.
+  - Scores : `q4_k_m_fast` 0.545 @ 222.2 tok/s (PPL 5.191, RAM 2.3 Mo) < `q6_k_balanced` 0.699 @ 133.3 tok/s (PPL 3.288, RAM 2.3 Mo) < `q6_k_lora_coder` 0.814 @ 105.3 tok/s (PPL 2.667, Code=1.000, RAM 2.2 Mo) < `q8_0_accurate` 0.881 @ 83.3 tok/s (PPL 2.265, Maths=1.000, JSON=1.000, RAM 2.3 Mo).
+  - `reports/final_report.html` : 118 661 octets, 4 SVG purs sans `NaN`/`Infinity`, zéro CDN, zéro `innerHTML`.
