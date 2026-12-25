@@ -1,0 +1,275 @@
+# Journal des itérations contradictoires — `llamabench`
+
+Protocole : chaque boucle alterne explicitement `[BUILDER]`, `[CRITIC]` et `[REFEREE]` sur des vagues d'avancées vérifiées.
+
+---
+
+## Phase 1 — Fondation, Types & Configuration
+
+### Boucle 01
+- **[BUILDER]** Création de `pyproject.toml`, `llamabench/__init__.py`, `llamabench/__main__.py`, `llamabench/types.py` (enums, dataclasses gelées `SamplingParams`, `LoraAdapter`, `RuntimeConfig`, `ModelConfig`, `TimingMetrics`, `CompletionResponse`, `EvaluationResult`, gardes `NaN`/`Inf`/`bool`).
+- **[CRITIC]** Ajout de `tests/test_types.py` vérifiant rejet `bool`-comme-`int`, `NaN`/`Inf`, immutabilité `frozen=True`, assainissement JSON strict (`allow_nan=False`).
+- **[REFEREE]** Premier passage **BLOCKED** par `mypy --strict` (retours `Any` dans `to_dict`, import `pytest` sans stub, `type: ignore` inutiles, import `llamabench.cli`). Corrigé avec `sanitize_json_dict`, overrides mypy pour `pytest`/`yaml`/`psutil`, import dynamique dans `__main__.py`. Deuxième passage : **PASS** (5/5 tests, mypy strict OK, ruff OK).
+
+### Boucle 02
+- **[BUILDER]** Création de `llamabench/yaml_lite.py` : parseur YAML 1.2 pur Python (mappings, séquences bloc/flow, échappements, scalaires bloc `|`/`>`, commentaires, erreurs ligne/colonne).
+- **[CRITIC]** Ajout de `tests/test_yaml_lite.py` : problème Norvège (`NO`/`ON`/`OFF`/`yes`/`no` restent `str`), BOM + CRLF, `#` et `: ` dans chemins, tabulations interdites, clés dupliquées, octet NUL, bombe de récursion (80 crochets).
+- **[REFEREE]** **BLOCKED** par `ruff` (`SIM102` dans `_find_key_sep`). Corrigé et re-vérifié : **PASS** (10/10 tests, mypy strict OK, ruff OK).
+
+### Boucle 03
+- **[BUILDER]** Création de `llamabench/config.py` : chargement YAML/TOML, validation stricte des champs, rejet des clés inconnues, flags réservés et métacaractères shell, fingerprint SHA-256 canonique.
+- **[CRITIC]** Tests d'attaque dans `tests/test_config.py` : IDs dupliqués, `temperature < 0`, `top_p > 1`, `seed: true`, `max_tokens: false`, flags `--port`/`--model`/`a;rm -rf /`/`a$(id)`.
+- **[REFEREE]** **PASS** après validation complète Phase 1.
+
+### Boucle 04
+- **[BUILDER]** Ajout interpolation `${VAR}`, `${VAR:-default}`, échappement `$$`, héritage `defaults`, multi-LoRA (`--lora` / `--lora-scaled`), `build_llama_server_cmd` et `build_llama_cli_cmd` (sans `shell=True`).
+- **[CRITIC]** Découverte par audit d'un défaut subtil : `"${DIR}/${BAD"` passait la détection d'accolade non fermée car `${DIR}` matchait la regex. Corrigé par vérification résiduelle de `"${"` post-substitution. Ajout tests récursion env et priorité override.
+- **[REFEREE]** **PASS** après validation complète Phase 1.
+
+### Boucle 05
+- **[BUILDER]** Création de `examples/mock_benchmark.yaml`, `examples/mock_benchmark.toml` (parité stricte) et `examples/real_llama_cpp.yaml`, plus `diff_model_configs()`.
+- **[CRITIC]** Ajout de `tests/test_config_fuzz.py` (33+ payloads hostiles/malformés + fichiers NUL/UTF-8 invalide/TOML cassé) et test de parité fingerprint YAML == TOML.
+- **[REFEREE]** Premier passage **BLOCKED** par `payload29` (`tasks: [{name: math_reasoning, max_items: 0}]`) : `ValueError` brut au lieu de `ConfigError`. Corrigé dans `_parse_tasks`. Vérification finale Phase 1 ci-dessous.
+
+## Phase 2 — Client HTTP SSE, Métriques, Mock Server & Runner Anti-Zombie
+
+### Boucle 06
+- **[BUILDER]** Création de `llamabench/http_client.py` (client HTTP/1.1 + SSE pur stdlib, `time.monotonic_ns()` pour TTFT/ITL, chunked encoding, timeouts connexion/total/inactivité, plafond anti-OOM, protection CRLF).
+- **[CRITIC]** Ajout de `tests/test_http_client.py` : UTF-8 multi-octets coupé octet par octet, CRLF/LF, idle timeout, flux SSE tronqué sans `[DONE]`, codes 204/502, chunked, bombe mémoire, injection CRLF.
+- **[REFEREE]** Code mort `_iter_decoded_lines` supprimé. **PASS** sous `error::ResourceWarning` (0 fuite socket).
+
+### Boucle 07
+- **[BUILDER]** Création de `llamabench/metrics.py` (`ResourceMonitor` RAM arbre de processus via `psutil` ou fallback `/proc/<pid>/status`, VRAM `nvidia-smi` avec timeout et fallback `None`, stats `p10..p99/mean/std`).
+- **[CRITIC]** Ajout de `tests/test_metrics.py` : PID inexistant/négatif, filtres `NaN`/`Inf`/`bool`, `[N/A]` et timeout `nvidia-smi`, cycle de vie `ResourceMonitor`.
+- **[REFEREE]** Correction `RUF046` et `SIM105` via `ruff`. **PASS**.
+
+### Boucle 08
+- **[BUILDER]** Création des 4 datasets JSONL (`math_reasoning.jsonl`, `code_gen.jsonl`, `perplexity_corpus.jsonl`, `format_compliance.jsonl`) et de `llamabench/mock_server.py` (OpenAI + llama.cpp compatible, profils déterministes `q4_fast`/`q6_balanced`/`q8_accurate`/`lora_coder`/`fp16_slow`/`flaky_broken`, bind `127.0.0.1`).
+- **[CRITIC]** Tests endpoints `/v1/models`, streaming SSE, `max_tokens`/`stop`, concurrence, logprobs OpenAI & natifs dans `tests/test_mock_server.py`.
+- **[REFEREE]** **PASS** (0 processus orphelin).
+
+### Boucle 09
+- **[BUILDER]** Hooks d'injection de pannes dans `mock_server.py` (`--startup-delay-ms`, `--health-503-count`, `--cold-start-extra-ms`, `--fail-after-n` via `os._exit(137)`, `--truncate-sse`, `--stall-after-tokens`, `--malformed-json`, `--http-error-code`, `--spawn-helper-child`, `--bad-logprobs`, `--stderr-spam-kb`, `--exit-immediately`, en-têtes `X-Mock-*`).
+- **[CRITIC]** Tests déterministes de chaque mode de panne dans `tests/test_mock_server.py`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 10
+- **[BUILDER]** Création de `llamabench/runner.py` (`LlamaServerRunner` : ports éphémères, `start_new_session=True`, drains bornés stdout/stderr anti-deadlock, registre global PGID + `atexit`, state machine `/health` 503->200, arrêt `SIGTERM` -> `SIGKILL` pgid -> `wait()`).
+- **[CRITIC]** Ajout de `tests/test_runner_lifecycle.py` : `--spawn-helper-child` tué et récolté (`ProcessLookupError`), spam stderr 320 Ko sans blocage, crash immédiat < 2s, 503 perpétuel respectant `startup_timeout_s`.
+- **[REFEREE]** **PASS** (0 zombie, 0 ResourceWarning).
+
+### Boucle 11
+- **[BUILDER]** Ajout de `LlamaCliRunner` (one-shot + parseur stderr timings `llama.cpp` anciens/nouveaux formats) et politique de retry borné (502/503/504/reset) dans `runner.py`.
+- **[CRITIC]** Ajout de `tests/test_runner_metrics_bias.py` : `--cold-start-extra-ms 450` exclu des TTFT mesurés via warmup, garde division par 0 sur `0ms`, formats stderr `llama-cli`.
+- **[REFEREE]** **PASS** (64/64 tests, mypy strict 0 erreur sur 19 fichiers, ruff OK).
+
+## Phase 3 — Suite A : Raisonnement & Maths Déterministes
+
+### Boucle 12
+- **[BUILDER]** Création de `llamabench/tasks/__init__.py` (`BaseTask`, `build_task`, `load_jsonl_dataset` strict UTF-8/BOM + SHA-256 dataset + `max_items`).
+- **[CRITIC]** Ajout de `tests/test_tasks_core.py` (IDs dupliqués, JSON cassé avec numéro de ligne exact, vide, champ manquant, BOM UTF-8).
+- **[REFEREE]** Suppression import `Any` inutilisé. **PASS**.
+
+### Boucle 13
+- **[BUILDER]** Création de `llamabench/tasks/math_reasoning.py` (extracteur ordonné `\boxed{}`, `<answer>`, `####`, `Final Answer:` + vérificateur exact/symbolique pur Python sans `eval()`).
+- **[CRITIC]** Tests anti-faux-positifs (`tests/test_math_reasoning.py`) : nombre intermédiaire CoT, sous-chaîne `12` vs `120`/`12.5`, refus spéculatif, multiples `\boxed{}`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 14
+- **[BUILDER]** Équivalences symboliques (polynômes sparse `Fraction`, radicaux `sqrt`, ensembles `{a,b}=={b,a}`, notation scientifique, pourcentages, séparateurs de milliers, multiplication implicite).
+- **[CRITIC]** Tests DoS/injection (`9^9^9`, `2^100000`, `1/0`, parenthèses x40, `__import__`, `sqrt(-4)`, `x^50`, temps < 50ms). **Faille trouvée** : `15\%` non normalisé -> corrigé dans `_clean_latex_expr`.
+- **[REFEREE]** Correction `RUF001` (`×`/`−` échappés). **PASS**.
+
+### Boucle 15
+- **[BUILDER]** Alignement `math_reasoning.jsonl` et profils `mock_server.py`.
+- **[CRITIC]** **Bug de fixture découvert par audit** : `_MATH_WRONG["math-06"]` valait `3\sqrt{8}`, mathématiquement égal à `6\sqrt{2}`. Corrigé en `4\sqrt{3}`. Ajout `tests/test_math_integration.py`.
+- **[REFEREE]** **PASS** (`q8_accurate == 1.0 > lora_coder > q6_balanced > q4_fast`).
+
+### Boucle 16
+- **[BUILDER]** Diagnostics détaillés d'échec (`extraction_method`, `normalized_extracted`, `normalized_expected`, `mismatch_reason`).
+- **[CRITIC]** Tests de fuzzing sur entrées tronquées/malformées sans exception.
+- **[REFEREE]** **PASS**.
+
+## Phase 4 — Suite B : Génération de Code Python en Sandbox Isolé
+
+### Boucle 17
+- **[BUILDER]** Création de `llamabench/tasks/code_gen.py` : extracteur Python multi-blocs + harnais `sys.executable -I`, `start_new_session=True`, tempdir isolé, **verdict JSON sur FD pipe dédié (`pass_fds`) protégé par nonce 128-bit**.
+- **[CRITIC]** Tests `tests/test_code_gen_security.py` : `while True: pass`, capture `BaseException`+sleep, récursion infinie, flood stdout + spoofing JSON, `os._exit(0)`, `sys.exit(0)`.
+- **[REFEREE]** **PASS** (0 zombie).
+
+### Boucle 18
+- **[BUILDER]** Défense en profondeur : `RLIMIT_CPU`, `RLIMIT_AS=512 Mo`, `RLIMIT_FSIZE`, `RLIMIT_NOFILE` (sans toucher `RLIMIT_NPROC`), `sys.addaudithook` bloquant exec/fork/spawn/socket/ctypes/écritures et lectures hors sandbox, liste noire d'imports.
+- **[CRITIC]** **Bug découvert par `test_sandbox_valid_code_and_safe_stdlib`** : `import heapq` déclenchait le hook `open()` sur `/usr/lib/python3.12/heapq.py`. Corrigé en pré-important la stdlib sûre avant d'activer l'audit hook (les `open()` directs restent bloqués).
+- **[REFEREE]** **PASS** (12/12 attaques bloquées dont bombe RAM 1 Go).
+
+### Boucle 19
+- **[BUILDER]** Exécution granulaire par test unitaire (`tests_passed`, `tests_total`, tracebacks bornés, isolation namespace par test).
+- **[CRITIC]** Tests `tests/test_code_gen.py` : état global, repr non-ASCII, vérification zéro dossier `/tmp/llamabench_sandbox_*` résiduel.
+- **[REFEREE]** **PASS**.
+
+### Boucle 20
+- **[BUILDER]** Alignement profils `mock_server.py` (Suite B) et extraction de balises tronquées.
+- **[CRITIC]** Ajout `tests/test_code_gen_integration.py` (4 profils).
+- **[REFEREE]** **PASS** (`lora_coder == 1.0 >= q8_accurate > q6_balanced > q4_fast`).
+
+### Boucle 21
+- **[BUILDER]** Sémaphore asyncio borné (4 sandboxes concurrentes).
+- **[CRITIC]** Stress-test `test_sandbox_concurrent_stress_mixed` (12 sandboxes simultanées : valides + boucles infinies + bombes RAM).
+- **[REFEREE]** **PASS**.
+
+## Phase 5 — Suites C (Perplexité) & D (Conformité Format)
+
+### Boucle 22
+- **[BUILDER]** Création de `llamabench/tasks/perplexity.py` (NLL/PPL pondérée par nombre exact de tokens, garde overflow `MAX_NLL_EXP=700`).
+- **[CRITIC]** Tests `tests/test_perplexity.py` : preuve pondération vs moyenne naïve, BOS `None`, vide, `logprob > 0`, `NaN`/`-inf`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 23
+- **[BUILDER]** Fenêtre glissante `plan_sliding_windows` + couverture exacte overlap + rejet longueur tokens/logprobs incohérente.
+- **[CRITIC]** Tests bornes `stride`, non double-comptage, absence de logprobs rejetée explicitement.
+- **[REFEREE]** **PASS**.
+
+### Boucle 24
+- **[BUILDER]** Score normalisé Pareto conservant `perplexity` brute en métrique primaire.
+- **[CRITIC]** Tests `tests/test_perplexity_integration.py` (classement `q8 < q6 < q4` + 4 modes chaos `--bad-logprobs`: `nan`, `positive`, `missing`, `truncated`).
+- **[REFEREE]** **PASS**.
+
+### Boucle 25
+- **[BUILDER]** Création de `llamabench/tasks/format_compliance.py` (validateur JSON Schema pur Python, JSONPath, rejet `NaN`/`Inf`, clés dupliquées `object_pairs_hook`, mode strict vs Markdown).
+- **[CRITIC]** Tests `tests/test_format_compliance.py` : `bool`≠`int`/`number`, `[1, true, 0, false]` distincts dans `uniqueItems`, `multipleOf` en `Decimal`, texte parasite après JSON.
+- **[REFEREE]** **PASS**.
+
+### Boucle 26
+- **[BUILDER]** Garde profondeur JSON (`MAX_JSON_DEPTH=64`), formats `email`/`date`/`date-time`/`uuid`/`uri`, combinators `allOf`/`anyOf`/`oneOf`/`not`.
+- **[CRITIC]** Fuzzing profondeur 120, date invalide `2025-02-30`, `oneOf` double match, octet NUL, JSON tronqué.
+- **[REFEREE]** Corrections `ruff` (`RUF010`, `SIM102`). **PASS**.
+
+### Boucle 27
+- **[BUILDER]** Alignement profils `mock_server.py` pour Suite D.
+- **[CRITIC]** Tests `tests/test_format_integration.py` vérifiant détection stricte des 2 blocs ```json de `q6_balanced` et acceptation en mode non strict.
+- **[REFEREE]** **PASS**.
+
+### Boucle 28
+- **[BUILDER]** Création de `llamabench/tasks/scoring.py` (agrégation par suite + composite Pareto).
+- **[CRITIC]** Tests `tests/test_scoring.py` (vide, 100% timeouts/erreurs, filtrage NaN/Inf).
+- **[REFEREE]** **PASS** (mypy strict 0 erreur sur 36 fichiers).
+
+## Phase 6 — Persistance SQLite Incrémentale & Reprise Crash
+
+### Boucle 29
+- **[BUILDER]** Création de `llamabench/storage.py` (WAL, `busy_timeout=15000`, `foreign_keys=ON`, `synchronous=NORMAL`, `isolation_level=None` + `BEGIN IMMEDIATE`, tables `schema_migrations`/`runs`/`model_runs`/`item_results`).
+- **[CRITIC]** Tests `tests/test_storage.py` : upsert idempotent, incrément `attempt`, violation FK rejetée, surrogates UTF-8 et sorties 120 Ko tronquées proprement.
+- **[REFEREE]** Suppression helper inutilisé `_sample_manifest`. **PASS**.
+
+### Boucle 30
+- **[BUILDER]** Verrou `RLock` + boucle retry backoff jitter sur `SQLITE_BUSY`/`SQLITE_LOCKED` + suivi `worker_pid`.
+- **[CRITIC]** Tests `tests/test_storage_concurrency.py` : 8 threads × 30 écritures et 4 processus OS `spawn` × 25 écritures simultanées -> 0 erreur lock, 0 perte, `integrity_check == ok`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 31
+- **[BUILDER]** `find_resumable_run`, `verify_resume_compatibility` (drift manifeste/modèle/dataset), `recover_stale_model_runs`, filtrage `--retry-errors`.
+- **[CRITIC]** Tests `tests/test_storage_resume.py` : drift température bloqué sans `--force-resume`, `--retry-errors` ne relance que les échecs/timeouts.
+- **[REFEREE]** **PASS**.
+
+### Boucle 32
+- **[BUILDER]** Requêtes analytiques `build_run_analytics` (synthèse modèle, distributions TTFT/latence/tok/s, questions échouées/divergentes).
+- **[CRITIC]** Test sur DB mixte (vide, 100% timeout, 400 items) dans `tests/test_storage.py`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 33
+- **[BUILDER]** `checkpoint()` WAL à la fermeture et initialisation transactionnelle atomique du schéma.
+- **[CRITIC]** Test sous-processus `os._exit(1)` sans `close()` ni `checkpoint()` -> réouverture DB `integrity_check == ok`, 5/5 items préservés, récupération `running -> interrupted`.
+- **[REFEREE]** **PASS** (6/6 tests Phase 6, mypy strict 0 erreur sur 40 fichiers, ruff OK).
+
+## Phase 7 — Orchestrateur, Chaos & CLI
+
+### Boucle 34
+- **[BUILDER]** Création de `llamabench/orchestrator.py` + raccordement `RuntimeConfig` (`code_timeout_s`, `code_memory_limit_mb`, `perplexity_window`, `perplexity_stride`, `use_native_endpoint`) et correction perplexité corpus pondérée par tokens dans `scoring.py`.
+- **[CRITIC]** Ajout de `tests/test_orchestrator.py` (isolation échec démarrage modèle 1 vs modèle 2, exclusion warmup des items et TTFT mesurés, `peak_ram_mb > 0`) et test pondération inter-documents dans `tests/test_scoring.py`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 35
+- **[BUILDER]** Annulation immédiate de la tâche `evaluate_item` en cours sur `SIGINT`/`SIGTERM` via `asyncio.wait({eval_task, stop_task})`, statut `interrupted`, arrêt PGID et checkpoint SQLite.
+- **[CRITIC]** Ajout de `tests/test_chaos_crash_resume.py` : crash mid-run (`--fail-after-n 3`) + reprise `--resume --retry-errors`, et vrai `SIGTERM` sur sous-processus CLI -> code 130, 0 processus `mock_server` orphelin, reprise `--resume` préservant `attempt == 1` et `created_at` des items déjà réussis.
+- **[REFEREE]** **PASS**.
+
+### Boucle 36
+- **[BUILDER]** Auto-restart borné du serveur sur `SERVER_CRASH` et classification fine (`STREAM_TRUNCATED`, `TIMEOUT`, `HTTP_ERROR`, `MALFORMED_RESPONSE`).
+- **[CRITIC]** Ajout de `tests/test_chaos_fault_injection.py` couvrant SSE tronqué, stall timeout, HTTP 500/503, JSON malformé et crash `os._exit(137)` + auto-restart (`restart_count >= 1`).
+- **[REFEREE]** **PASS**.
+
+### Boucle 37
+- **[BUILDER]** Création de `llamabench/cli.py` (`validate`, `run`, `report`, `status`, `export`, `mock-server`, alias `--out`/`--output`, codes de retour stricts `0`/`1`/`2`/`130`).
+- **[CRITIC]** Ajout de `tests/test_cli.py` (validation manifeste, modèle inconnu exit 1, flag inconnu exit 2, exports JSON/CSV).
+- **[REFEREE]** **PASS** (`python3 -m llamabench validate examples/mock_benchmark.yaml` valide).
+
+### Boucle 38
+- **[BUILDER]** Capture des métadonnées environnementales (`describe_env`), empreinte SHA-256 du manifeste et des datasets.
+- **[CRITIC]** Ajout de `tests/test_reproducibility.py` : double run indépendant -> scores/pass/sorties/perplexités strictement identiques + invariants `0 < ttft_ms <= total_ms`, `gen_tok_s > 0`, `peak_ram_mb > 0`.
+- **[REFEREE]** **PASS** (14/14 tests Phase 7, mypy strict 0 erreur sur 47 fichiers, ruff OK, 0 orphelin).
+
+## Phase 8 — Rapport HTML Autonome & Graphiques SVG Purs
+
+### Boucle 39
+- **[BUILDER]** Création de `llamabench/report_charts.py` : calcul exact `compute_pareto_frontier` (ex-aequo tous Pareto-optimaux, dominés exclus, `NaN`/`Inf` filtrés) et générateurs SVG purs (Pareto scatter+ligne, boîtes à moustaches TTFT/latence, barres groupées par suite, palette Okabe-Ito, ARIA `role="img"`, `<title>`).
+- **[CRITIC]** Ajout de `tests/test_report_charts.py` (0/1/N modèles, égalités, XML strict `ET.fromstring()`, zéro `NaN`/`Infinity`).
+- **[REFEREE]** Correction `mypy --strict` : ajout `TypeGuard[int | float]` sur `_is_finite_num`. **PASS**.
+
+### Boucle 40
+- **[BUILDER]** Moteur de diff côte à côte (`build_side_by_side_diff_html` via `difflib.SequenceMatcher`, référence = meilleur modèle passant sinon attendu, troncature sûre > 4000 caractères avec compteur d'octets).
+- **[CRITIC]** Ajout de `tests/test_report_diff.py` (sortie 50 Ko, payloads `<script>`/`onerror`/`<style>`, Unicode/LaTeX).
+- **[REFEREE]** **PASS**.
+
+### Boucle 41
+- **[BUILDER]** Assemblage `generate_html_report` et `write_html_report` dans `llamabench/report.py` : fichier HTML5 unique autonome, zéro CDN externe, KPIs, tableau triable, filtres diff, pied de page reproductibilité, échappement JSON `\u003c`/`\u003e`/`\u0026`/`\u2028`/`\u2029`.
+- **[CRITIC]** Audit XSS global dans `tests/test_report_html.py` (injection sur `name`, `model_id`, `model_path`, `prompt`, `output`, `error_message`, `diagnostics`).
+- **[REFEREE]** **PASS**.
+
+### Boucle 42
+- **[BUILDER]** Anti-collision des étiquettes Pareto (`_place_labels_without_overlap`) bornée strictement dans le `viewBox`, troncature propre des noms de 80 caractères, affichage `N/A` VRAM sans GPU.
+- **[CRITIC]** Test 2 modèles quasi superposés + nom 80 chars + 10 modèles dans `tests/test_report_charts.py`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 43
+- **[BUILDER]** JS vanilla strictement sans `innerHTML` ni `eval` (`textContent`, `dataset`, `hidden`, `classList`).
+- **[CRITIC]** Stress-test 8 modèles x 50 items = 400 résultats (< 1s) et audit DOM-XSS dans `tests/test_report_html.py`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 44
+- **[BUILDER]** `verify_report_html` initialement par regex, puis **renforcé avec `html.parser.HTMLParser` stdlib** après qu'un test XSS ait révélé un faux positif regex sur `onerror=` correctement échappé (`&lt;img src=x onerror=&quot;...&quot;&gt;`).
+- **[CRITIC]** Ajout de `tests/test_report_e2e.py` (génération et audit d'un vrai rapport via CLI).
+- **[REFEREE]** **PASS** (7/7 tests Phase 8, mypy strict 0 erreur sur 54 fichiers).
+
+## Phase 9 — Red-Teaming Système, Hygiène & Compatibilité `llama.cpp`
+
+### Boucle 45
+- **[BUILDER]** Vérification de la fermeture systématique des FDs, pipes, sockets, connexions SQLite et répertoires sandbox dans toute la base.
+- **[CRITIC]** Ajout de `tests/test_resource_leaks.py` (cycles start/stop avec `--spawn-helper-child`, crash immédiat, sandbox valide + timeout) : `/proc/self/fd` stable, `/tmp/llamabench_sandbox_*` vide, 0 orphelin.
+- **[REFEREE]** Correction `SIM105` via `contextlib.suppress`. **PASS**.
+
+### Boucle 46
+- **[BUILDER]** Revue des interactions multi-pannes entre auto-restart, reprise, métriques partielles et génération HTML.
+- **[CRITIC]** Ajout de `tests/test_chaos_gauntlet.py` : 5 modèles simultanés (sain, crash démarrage, crash mid-run + auto-restart, SSE tronqué, cold-start 400ms + warmup) + reprise `--resume` + `verify_report_html()` + `integrity_check == ok` + 0 orphelin.
+- **[REFEREE]** **PASS**.
+
+### Boucle 47
+- **[BUILDER]** Rédaction de `README.md` complet (installation, CLI, manifestes YAML/TOML, mode mock vs `llama.cpp`).
+- **[CRITIC]** Ajout de `tests/test_static_hygiene.py` vérifiant par AST/regex sur `llamabench/` : zéro `shell=True`, zéro `eval()`, zéro `except:` nu, zéro `TODO`/`FIXME`, zéro `# type: ignore`.
+- **[REFEREE]** **PASS**.
+
+### Boucle 48
+- **[BUILDER]** Validation fine des variantes `llama.cpp` (`--lora`, `--lora-scaled`, `/health` variants, fallback 404 -> `/v1/models`, timings `llama-cli`, `/completion` logprobs natif).
+- **[CRITIC]** Ajout de `tests/test_llama_cpp_compat.py`.
+- **[REFEREE]** Correction `SIM300` et `RUF002`. **PASS** (6/6 tests Phase 9, mypy strict 0 erreur sur 57 fichiers).
+
+## Phase 10 — Certification Finale E2E & Livrables
+
+### Boucle 49
+- **[BUILDER]** Finalisation de `examples/mock_benchmark.yaml` (matrice 4 modèles sur les 4 suites complètes avec warmup=1).
+- **[CRITIC]** Parcours CLI clean-room complet : `validate` -> `run` (`reports/final_bench.sqlite`, `reports/final_report.html`, 196/196 items, 4/4 modèles complets, 0 échec) -> `status` -> `export` JSON (`reports/final_export.json`) & CSV (`reports/final_export.csv`).
+- **[REFEREE]** `verify_report_html(reports/final_report.html)` -> `[]` (120 390 octets, zéro CDN, zéro XSS, SVG XML valides). Profils vérifiés : `q4_k_m_fast` (0.545 @ 222.2 tok/s, PPL 5.197) < `q6_k_balanced` (0.699 @ 133.3 tok/s, PPL 3.271) < `q6_k_lora_coder` (0.815 @ 105.3 tok/s, PPL 2.604, Code=1.000) < `q8_0_accurate` (0.880 @ 83.3 tok/s, PPL 2.285, Maths=1.000, JSON=1.000).
+
+### Boucle 50
+- **[BUILDER]** Audit final du journal (`docs/iterations_log.md` : 50 boucles distinctes) et publication du rapport autonome `llamabench_report.html`.
+- **[CRITIC]** **Faux positif détecté lors du gate final sur `test_chaos_gauntlet.py`** : `list_live_child_pids_matching("llamabench.mock_server")` matchait la commande shell parent contenant le texte de vérification. Corrigé par ajout de `list_live_mock_server_pids()` dans `llamabench/metrics.py` inspectant strictement `argv` (`python* -m llamabench.mock_server`).
+- **[REFEREE]** Gate final intégral (146/146 tests PASS, 0 failed, 0 skipped, `mypy --strict` 0 erreur, `ruff check` 0 erreur, 0 processus `mock_server` résiduel, 0 dossier sandbox `/tmp`).

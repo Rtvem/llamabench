@@ -1,0 +1,15 @@
+{"id":"math-01","prompt":"Compute 17 * 23 + 14. Put your final answer inside \\boxed{}.","expected":"405","metadata":{"category":"arithmetic","difficulty":"easy","answer_type":"integer"}}
+{"id":"math-02","prompt":"Simplify the exact fraction 3/4 + 5/6 - 1/2. Put your final answer inside \\boxed{}.","expected":"13/12","metadata":{"category":"fractions","difficulty":"easy","answer_type":"fraction"}}
+{"id":"math-03","prompt":"Solve for x: 3x - 7 = 2x + 5. Put your final answer inside \\boxed{}.","expected":"12","metadata":{"category":"algebra","difficulty":"easy","answer_type":"integer"}}
+{"id":"math-04","prompt":"A train travels 180 km in 2.5 hours. What is its average speed in km/h? Put your final answer inside \\boxed{}.","expected":"72","metadata":{"category":"word_problem","difficulty":"easy","answer_type":"integer"}}
+{"id":"math-05","prompt":"Compute 15% of 240. Put your final answer inside \\boxed{}.","expected":"36","metadata":{"category":"percentage","difficulty":"easy","answer_type":"integer"}}
+{"id":"math-06","prompt":"Simplify \\sqrt{72}. Express as a simplified radical inside \\boxed{}.","expected":"6\\sqrt{2}","metadata":{"category":"radicals","difficulty":"medium","answer_type":"symbolic"}}
+{"id":"math-07","prompt":"Expand (x - 3)(x + 3). Put your final answer inside \\boxed{}.","expected":"x^2 - 9","metadata":{"category":"algebra","difficulty":"medium","answer_type":"symbolic"}}
+{"id":"math-08","prompt":"What is the sum of the first 20 positive integers? Put your final answer inside \\boxed{}.","expected":"210","metadata":{"category":"combinatorics","difficulty":"easy","answer_type":"integer"}}
+{"id":"math-09","prompt":"Find the roots of x^2 - 5x + 6 = 0 as a set. Put your final answer inside \\boxed{}.","expected":"{2, 3}","metadata":{"category":"quadratic","difficulty":"medium","answer_type":"set"}}
+{"id":"math-10","prompt":"Compute (2^5 * 3^2) / 16. Put your final answer inside \\boxed{}.","expected":"18","metadata":{"category":"exponents","difficulty":"easy","answer_type":"integer"}}
+{"id":"math-11","prompt":"If a rectangle has perimeter 34 and length 10, what is its area? Put your final answer inside \\boxed{}.","expected":"70","metadata":{"category":"geometry","difficulty":"medium","answer_type":"integer"}}
+{"id":"math-12","prompt":"Compute 0.125 * 64 + 2.5. Put your final answer inside \\boxed{}.","expected":"10.5","metadata":{"category":"decimals","difficulty":"easy","answer_type":"decimal"}}
+{"id":"math-13","prompt":"How many ways can 3 books be chosen from 7 distinct books (order does not matter)? Put your final answer inside \\boxed{}.","expected":"35","metadata":{"category":"combinatorics","difficulty":"medium","answer_type":"integer"}}
+{"id":"math-14","prompt":"Evaluate 2^10 - 1. Put your final answer inside \\boxed{}.","expected":"1023","metadata":{"category":"arithmetic","difficulty":"easy","answer_type":"integer"}}
+{"id":"math-15","prompt":"Solve the system x + y = 11 and x - y = 3. Give the value of x inside \\boxed{}.","expected":"7","metadata":{"category":"algebra","difficulty":"medium","answer_type":"integer"}}

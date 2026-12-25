@@ -1,0 +1,40 @@
+name: "real-llama-cpp-example"
+db_path: "reports/real_bench.sqlite"
+report_path: "reports/real_report.html"
+
+defaults:
+  backend: "llama_server"
+  binary_path: "${LLAMA_SERVER_BIN:-llama-server}"
+  sampling:
+    temperature: 0.0
+    top_p: 0.95
+    seed: 1337
+    max_tokens: 768
+  runtime:
+    ctx_size: 8192
+    n_gpu_layers: -1
+    threads: 8
+    startup_timeout_s: 120.0
+    request_timeout_s: 60.0
+    stream_idle_timeout_s: 20.0
+    warmup_requests: 2
+
+tasks:
+  - "math_reasoning"
+  - "code_gen"
+  - "perplexity"
+  - "format_compliance"
+
+models:
+  - id: "mistral-7b-q4_k_m"
+    model_path: "${MODELS_DIR:-/models}/mistral-7b-instruct-Q4_K_M.gguf"
+    quantization: "Q4_K_M"
+    llama_flags: ["--flash-attn", "--batch-size", "512"]
+
+  - id: "mistral-7b-q8_0-lora"
+    model_path: "${MODELS_DIR:-/models}/mistral-7b-instruct-Q8_0.gguf"
+    quantization: "Q8_0+LoRA"
+    loras:
+      - path: "${MODELS_DIR:-/models}/french-math-lora.gguf"
+        scale: 0.75
+    llama_flags: ["--flash-attn", "--batch-size", "512"]

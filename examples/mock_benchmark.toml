@@ -1,0 +1,88 @@
+name = "mock-matrix-v1"
+db_path = "reports/final_bench.sqlite"
+report_path = "reports/final_report.html"
+
+[defaults]
+backend = "mock"
+
+[defaults.sampling]
+temperature = 0.0
+top_p = 1.0
+seed = 42
+max_tokens = 512
+
+[defaults.runtime]
+ctx_size = 4096
+n_gpu_layers = 0
+startup_timeout_s = 15.0
+request_timeout_s = 15.0
+stream_idle_timeout_s = 5.0
+shutdown_timeout_s = 5.0
+warmup_requests = 1
+max_retries = 2
+max_server_restarts = 1
+health_poll_interval_s = 0.05
+code_timeout_s = 3.0
+code_memory_limit_mb = 512
+
+[[tasks]]
+name = "math_reasoning"
+strict_format = true
+
+[[tasks]]
+name = "code_gen"
+strict_format = true
+
+[[tasks]]
+name = "perplexity"
+strict_format = true
+
+[[tasks]]
+name = "format_compliance"
+strict_format = true
+
+[[models]]
+id = "q4_k_m_fast"
+model_path = "mock://models/llama-7b-Q4_K_M.gguf"
+quantization = "Q4_K_M"
+mock_profile = "q4_fast"
+mock_args = ["--cold-start-extra-ms", "120"]
+
+[models.metadata]
+family = "llama-mock-7b"
+tier = "speed"
+
+[[models]]
+id = "q6_k_balanced"
+model_path = "mock://models/llama-7b-Q6_K.gguf"
+quantization = "Q6_K"
+mock_profile = "q6_balanced"
+mock_args = ["--cold-start-extra-ms", "150"]
+
+[models.metadata]
+family = "llama-mock-7b"
+tier = "balanced"
+
+[[models]]
+id = "q8_0_accurate"
+model_path = "mock://models/llama-7b-Q8_0.gguf"
+quantization = "Q8_0"
+mock_profile = "q8_accurate"
+mock_args = ["--cold-start-extra-ms", "180"]
+
+[models.metadata]
+family = "llama-mock-7b"
+tier = "quality"
+
+[[models]]
+id = "q6_k_lora_coder"
+model_path = "mock://models/llama-7b-Q6_K.gguf"
+quantization = "Q6_K+LoRA"
+lora_path = "mock://adapters/coder-v2.gguf"
+lora_scale = 0.85
+mock_profile = "lora_coder"
+mock_args = ["--cold-start-extra-ms", "160"]
+
+[models.metadata]
+family = "llama-mock-7b"
+tier = "specialized"
